@@ -234,8 +234,9 @@ def create_demo_keyposes(context: bpy.types.Context, arm_obj: bpy.types.Object) 
             if pb.name == "Hips":
                 pb.keyframe_insert(data_path="location", frame=frame)
         # Ensure keyframe type is KEYFRAME (user keyframe)
-        action = arm_obj.animation_data.action
-        for fc in action.fcurves:
+        from .retargeter import get_action_fcurves
+
+        for fc in get_action_fcurves(arm_obj):
             for kp in fc.keyframe_points:
                 if abs(kp.co.x - frame) < 0.01:
                     kp.type = "KEYFRAME"

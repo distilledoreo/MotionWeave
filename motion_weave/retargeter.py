@@ -531,7 +531,7 @@ def apply_soma_clip_to_armature(
         resolved_type = keyframe_type or get_generated_keyframe_type()
         written_set = set(written_frames)
         mapped_bone_names = {bname for _, _, bname in calib.ordered_mapped_joints}
-        for fc in action.fcurves:
+        for fc in get_action_fcurves(arm_obj):
             # Only tag F-curves belonging to mapped pose bones
             if not fc.data_path.startswith('pose.bones["'):
                 continue
@@ -544,3 +544,37 @@ def apply_soma_clip_to_armature(
                     kp.type = resolved_type
 
     return len(written_frames)
+
+
+def get_action_fcurves(arm_obj: bpy.types.Object) -> list:
+    """Return F-curves for `arm_obj`'s active Action across Blender 3.6-4.x and Blender 5.0+ Slotted Actions."""
+    ad = getattr(arm_obj, "animation_data", None)
+    if ad is None or ad.action is None:
+        return []
+    action = ad.action
+    # Blender 3.6 - 4.x: direct Action.fcurves
+    if hasattr(action, "fcurves"):
+        return list(action.fcurves)
+    # Blender 5.0+: Slotted Actions / Channelbags
+    try:
+        from bpy_extras import anim_utils
+
+        cb = anim_utils.animdata_get_channelbag_for_assigned_slot(ad)
+        if cb is not None and hasattr(cb, "fcurves"):
+            return list(cb.fcurves)
+    except Exception:
+        pass
+    # Fallback: scan layers/strips/channelbags directly
+    slot = getattr(ad, "action_slot", None)
+    fcurves = []
+    for layer in getattr(action, "layers", ()):
+        for strip in getattr(layer, "strips", ()):
+            if slot is not None and hasattr(strip, "channelbag"):
+                cb = strip.channelbag(slot)
+                if cb is not None and hasattr(cb, "fcurves"):
+                    fcurves.extend(cb.fcurves)
+                    continue
+            for cb in getattr(strip, "channelbags", ()):
+                if hasattr(cb, "fcurves"):
+                    fcurves.extend(cb.fcurves)
+    return fcurves

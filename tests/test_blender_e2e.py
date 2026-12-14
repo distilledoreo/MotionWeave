@@ -372,9 +372,9 @@ def run_all_tests() -> None:
     remaining = get_user_keyframe_frames(soma_obj, {b.name for b in soma_obj.data.bones})
     assert remaining == [1, 18, 35, 70], f"Expected [1, 18, 35, 70] after clear, got {remaining}"
     # Verify NO generated keyframes remain
-    from motion_weave.retargeter import get_generated_keyframe_type
+    from motion_weave.retargeter import get_action_fcurves, get_generated_keyframe_type
     gen_type = get_generated_keyframe_type()
-    for fc in soma_obj.animation_data.action.fcurves:
+    for fc in get_action_fcurves(soma_obj):
         assert all(kp.type != gen_type for kp in fc.keyframe_points)
     print("[PASS] Clear Generated preserved user keyframes and removed all GENERATED keys")
 
@@ -456,77 +456,39 @@ def run_all_tests() -> None:
     assert res == {"FINISHED"}
     print("[PASS] Text-to-Pose Clipboard JSON + Offline Preset + Mirror + MotionBricks In-Betweening:", settings.last_status_message)
 
-    # 11. Test Local BlazePose 3D (~5.6 MB) Image-to-Pose on REAL rendered Blender pose images -> SOMA & Sophia -> MotionBricks!
+    # 11. Test Local BlazePose 3D (~5.6 MB) Image-to-Pose + Bundled Visual Pose Library -> Sophia -> MotionBricks!
     from motion_weave.model_manager import resolve_blazepose_model_path
 
     if resolve_blazepose_model_path() is not None:
-        # Render two real pose images (Wave + Low Crouch) of SOMA mannequin with Blender Workbench
-        cam_data = bpy.data.cameras.new("TestCam")
-        cam_obj = bpy.data.objects.new("TestCam", cam_data)
-        bpy.context.collection.objects.link(cam_obj)
-        cam_obj.location = (0.0, -3.2, 0.95)
-        cam_obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
-        bpy.context.scene.camera = cam_obj
-        bpy.context.scene.render.engine = "BLENDER_WORKBENCH"
-        bpy.context.scene.render.resolution_x = 320
-        bpy.context.scene.render.resolution_y = 320
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            img_wave = Path(tmpdir) / "wave.png"
-            img_crouch = Path(tmpdir) / "crouch.png"
-
-            # Render Wave pose centered at origin
-            bpy.ops.object.select_all(action="DESELECT")
-            soma_obj.select_set(True)
-            bpy.context.view_layer.objects.active = soma_obj
-            soma_obj.animation_data_clear()
-            for pb in soma_obj.pose.bones:
-                pb.location = (0.0, 0.0, 0.0)
-                pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-            settings.pose_keep_root_anchor = False
-            bpy.context.scene.frame_set(1)
-            settings.offline_pose_preset = "WAVE_GREETING"
-            bpy.ops.mw.apply_offline_preset()
-            bpy.context.scene.render.filepath = str(img_wave)
-            bpy.ops.render.render(write_still=True)
-
-            # Render Athletic Ready pose centered at origin
-            settings.offline_pose_preset = "ATHLETIC_READY"
-            bpy.ops.mw.apply_offline_preset()
-            bpy.context.scene.render.filepath = str(img_crouch)
-            bpy.ops.render.render(write_still=True)
-            settings.pose_keep_root_anchor = True
-
-            # Now clear Sophia's animation and pose her ENTIRELY from the two rendered images via BlazePose 3D!
-            bpy.ops.object.select_all(action="DESELECT")
-            sophia_obj.select_set(True)
-            bpy.context.view_layer.objects.active = sophia_obj
-            sophia_obj.animation_data_clear()
-            bpy.ops.mw.auto_detect_mapping()
-
-            bpy.context.scene.frame_set(1)
-            settings.pose_reference_image = str(img_wave)
-            settings.pose_mirror_image = False
-            assert bpy.ops.mw.generate_pose_image() == {"FINISHED"}
-            print("[PASS] BlazePose 3D Image-to-Pose (Wave -> Sophia):", settings.last_status_message)
-
-            bpy.context.scene.frame_set(30)
-            settings.pose_reference_image = str(img_crouch)
-            assert bpy.ops.mw.generate_pose_image() == {"FINISHED"}
-            print("[PASS] BlazePose 3D Image-to-Pose (Ready -> Sophia):", settings.last_status_message)
-
-            # Generate MotionBricks AI In-Betweens directly between the two Image-to-Pose keyframes on Sophia!
-            assert bpy.ops.mw.generate_inbetweens() == {"FINISHED"}
-            print("[PASS] End-to-End BlazePose 3D -> Sophia Studio FK -> MotionBricks:", settings.last_status_message)
-
-        bpy.data.objects.remove(cam_obj, do_unlink=True)
-
-        # 11a. Test Bundled Visual Pose Library + Thumbnail Previews + Custom Pose Folder + Apply & Step -> MotionBricks!
         from motion_weave.pose_gallery import get_pose_enum_items, load_bundled_entries, resolve_selected_library_entry
 
         bundled = load_bundled_entries(force_reload=True)
         assert len(bundled) == 13, f"Expected 13 bundled studio poses, got {len(bundled)}"
+        by_id = {e.pose_id: e for e in bundled}
 
+        # Pose Sophia directly via mw.generate_pose_image (custom single-file image picker)
+        bpy.ops.object.select_all(action="DESELECT")
+        sophia_obj.select_set(True)
+        bpy.context.view_layer.objects.active = sophia_obj
+        sophia_obj.animation_data_clear()
+        bpy.ops.mw.auto_detect_mapping()
+
+        bpy.context.scene.frame_set(1)
+        settings.pose_reference_image = str(by_id["stand_confident"].path)
+        settings.pose_mirror_image = False
+        assert bpy.ops.mw.generate_pose_image() == {"FINISHED"}
+        print("[PASS] BlazePose 3D Image-to-Pose (Stand -> Sophia):", settings.last_status_message)
+
+        bpy.context.scene.frame_set(30)
+        settings.pose_reference_image = str(by_id["run_sprint"].path)
+        assert bpy.ops.mw.generate_pose_image() == {"FINISHED"}
+        print("[PASS] BlazePose 3D Image-to-Pose (Sprint -> Sophia):", settings.last_status_message)
+
+        # Generate MotionBricks AI In-Betweens directly between the two Image-to-Pose keyframes on Sophia!
+        assert bpy.ops.mw.generate_inbetweens() == {"FINISHED"}
+        print("[PASS] End-to-End BlazePose 3D -> Sophia Studio FK -> MotionBricks:", settings.last_status_message)
+
+        # 11a. Test Bundled Visual Pose Library + Thumbnail Previews + Custom Pose Folder + Apply & Step -> MotionBricks!
         bpy.ops.object.select_all(action="DESELECT")
         sophia_obj.select_set(True)
         bpy.context.view_layer.objects.active = sophia_obj

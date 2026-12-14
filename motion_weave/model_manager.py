@@ -36,8 +36,21 @@ def default_cache_dir() -> Path:
 
 
 def get_deps_dir(custom_cache_dir: str = "") -> Path:
+    """Return a Python-ABI-isolated deps directory (so Blender 4.x Py3.12 and 5.x Py3.13 don't collide)."""
     base = Path(custom_cache_dir).expanduser() if custom_cache_dir.strip() else default_cache_dir()
-    return base / "deps"
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    versioned = base / f"deps_{py_tag}"
+    legacy = base / "deps"
+    if versioned.is_dir():
+        return versioned
+    # Reuse legacy `deps/` if it already holds binaries matching this Python ABI
+    if legacy.is_dir():
+        abi_token = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
+        abi_win = f"cp{sys.version_info.major}{sys.version_info.minor}"
+        capi = legacy / "onnxruntime" / "capi"
+        if capi.is_dir() and any(abi_token in p.name or abi_win in p.name for p in capi.iterdir()):
+            return legacy
+    return versioned
 
 
 def get_models_dir(custom_cache_dir: str = "") -> Path:

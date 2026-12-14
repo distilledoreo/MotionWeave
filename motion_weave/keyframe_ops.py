@@ -23,6 +23,7 @@ from .retargeter import (
     calibrate_rig,
     ensure_fk_mode,
     extract_soma_pose_at_frame,
+    get_action_fcurves,
     get_generated_keyframe_type,
 )
 from .rig_presets import detect_rig_preset, load_mapping_json, save_mapping_json
@@ -56,9 +57,8 @@ def get_user_keyframe_frames(arm_obj: bpy.types.Object, mapped_bones: set[str]) 
     if arm_obj.animation_data is None or arm_obj.animation_data.action is None:
         return []
     gen_type = get_generated_keyframe_type()
-    action = arm_obj.animation_data.action
     frames: set[int] = set()
-    for fc in action.fcurves:
+    for fc in get_action_fcurves(arm_obj):
         if not fc.data_path.startswith('pose.bones["'):
             continue
         bname = fc.data_path.split('"', 2)[1]
@@ -80,9 +80,8 @@ def clear_generated_keyframes(
     if arm_obj.animation_data is None or arm_obj.animation_data.action is None:
         return 0
     gen_type = get_generated_keyframe_type()
-    action = arm_obj.animation_data.action
     removed = 0
-    for fc in action.fcurves:
+    for fc in get_action_fcurves(arm_obj):
         if not fc.data_path.startswith('pose.bones["'):
             continue
         bname = fc.data_path.split('"', 2)[1]
@@ -113,8 +112,7 @@ def _shift_keyframes_from(
     """Shift all keyframes at or after `from_frame` by `delta` frames (used in AI_AUTO timing mode)."""
     if delta == 0 or arm_obj.animation_data is None or arm_obj.animation_data.action is None:
         return
-    action = arm_obj.animation_data.action
-    for fc in action.fcurves:
+    for fc in get_action_fcurves(arm_obj):
         if not fc.data_path.startswith('pose.bones["'):
             continue
         bname = fc.data_path.split('"', 2)[1]
@@ -550,8 +548,7 @@ class MW_OT_KeyBodyPose(Operator):
                 pb.keyframe_insert(data_path="location", frame=frame)
 
         # Ensure all inserted points at this frame are marked as permanent user 'KEYFRAME'
-        action = arm_obj.animation_data.action
-        for fc in action.fcurves:
+        for fc in get_action_fcurves(arm_obj):
             if not fc.data_path.startswith('pose.bones["'):
                 continue
             bname = fc.data_path.split('"', 2)[1]
@@ -628,7 +625,7 @@ class MW_OT_DeleteUserKey(Operator):
         mapped_bones = {b for b in mapping.values() if b and b in arm_obj.data.bones}
         frame = scene.frame_current
         removed = 0
-        for fc in arm_obj.animation_data.action.fcurves:
+        for fc in get_action_fcurves(arm_obj):
             if not fc.data_path.startswith('pose.bones["'):
                 continue
             bname = fc.data_path.split('"', 2)[1]
@@ -688,7 +685,7 @@ class MW_OT_PromoteFrameToUserKey(Operator):
         cur_f = context.scene.frame_current
         gen_type = get_generated_keyframe_type()
         count = 0
-        for fc in arm_obj.animation_data.action.fcurves:
+        for fc in get_action_fcurves(arm_obj):
             for kp in fc.keyframe_points:
                 if abs(kp.co.x - cur_f) < 0.01 and kp.type == gen_type:
                     kp.type = "KEYFRAME"

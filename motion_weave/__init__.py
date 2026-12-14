@@ -5,7 +5,7 @@ from __future__ import annotations
 bl_info = {
     "name": "MotionWeave — AI Motion In-Betweening",
     "author": "MotionWeave Contributors",
-    "version": (1, 5, 0),
+    "version": (1, 5, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MotionWeave",
     "description": "Local AI motion in-betweening (MotionBricks), quick keyframing, visual studio pose library + BlazePose 3D, and LLM Copy/Paste posing",

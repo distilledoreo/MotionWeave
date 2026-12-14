@@ -29,6 +29,7 @@ from .retargeter import (
     calibrate_rig,
     ensure_fk_mode,
     extract_soma_pose_at_frame,
+    get_action_fcurves,
 )
 from .soma_math import heading_from_hip_positions, fk_soma_world_positions
 from .soma_constants import SOMA_LEFT_LEG_INDEX, SOMA_RIGHT_LEG_INDEX
@@ -68,13 +69,11 @@ def _ground_rig_to_floor(
             )
             hips_pb.location = loc_mat.to_translation()
             hips_pb.keyframe_insert(data_path="location", frame=frame)
-            action = arm_obj.animation_data.action if arm_obj.animation_data else None
-            if action is not None:
-                for fc in action.fcurves:
-                    if fc.data_path == f'pose.bones["{hips_pb.name}"].location':
-                        for kp in fc.keyframe_points:
-                            if abs(kp.co.x - frame) < 0.01:
-                                kp.type = "KEYFRAME"
+            for fc in get_action_fcurves(arm_obj):
+                if fc.data_path == f'pose.bones["{hips_pb.name}"].location':
+                    for kp in fc.keyframe_points:
+                        if abs(kp.co.x - frame) < 0.01:
+                            kp.type = "KEYFRAME"
 
 
 def _apply_anatomical_dict_to_current_frame(
