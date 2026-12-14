@@ -170,6 +170,70 @@ RIG_PRESETS: dict[str, dict[str, tuple[str, ...]]] = {
         "RightFoot": ("foot_r",),
         "RightToeBase": ("ball_r",),
     },
+    "STUDIO_FK": {
+        "Hips": ("RIG_root_ctr", "root_ctr", "Pelvis", "pelvis_ctr", "hips_ctr"),
+        "Spine1": ("RIG_spine01_ctr", "spine01_ctr", "Spine01"),
+        "Spine2": ("RIG_spine02_ctr", "spine02_ctr", "Spine02"),
+        "Chest": ("RIG_spine03_ctr", "spine03_ctr", "Spine03", "Chest_ctr"),
+        "Neck1": ("Neck", "neck_ctr", "RIG_neck_ctr"),
+        "Neck2": ("Neck02",),
+        "Head": ("Head", "head_ctr", "RIG_head_ctr"),
+        "Jaw": ("Jaw", "jaw_ctr"),
+        "LeftEye": ("Eye.L", "eye.L"),
+        "RightEye": ("Eye.R", "eye.R"),
+        "LeftShoulder": ("ArmClavicle.L", "clavicle.L", "Shoulder.L"),
+        "LeftArm": ("ArmUp_fk.L", "ArmUp.L"),
+        "LeftForeArm": ("ArmLow_fk.L", "ArmLow.L"),
+        "LeftHand": ("ArmWrist_fk.L", "ArmHand_fk.L", "ArmWrist.L"),
+        "LeftHandThumbEnd": ("Thumb03.L", "thumb_03.L"),
+        "LeftHandMiddleEnd": ("Middle03.L", "middle_03.L"),
+        "RightShoulder": ("ArmClavicle.R", "clavicle.R", "Shoulder.R"),
+        "RightArm": ("ArmUp_fk.R", "ArmUp.R"),
+        "RightForeArm": ("ArmLow_fk.R", "ArmLow.R"),
+        "RightHand": ("ArmWrist_fk.R", "ArmHand_fk.R", "ArmWrist.R"),
+        "RightHandThumbEnd": ("Thumb03.R", "thumb_03.R"),
+        "RightHandMiddleEnd": ("Middle03.R", "middle_03.R"),
+        "LeftLeg": ("LegUp_fk.L", "LegUp.L"),
+        "LeftShin": ("LegLow_fk.L", "LegLow.L"),
+        "LeftFoot": ("LegFoot_fk.L", "LegFoot.L"),
+        "LeftToeBase": ("LegToes_fk.L", "LegToes.L", "LegToe_fk.L"),
+        "RightLeg": ("LegUp_fk.R", "LegUp.R"),
+        "RightShin": ("LegLow_fk.R", "LegLow.R"),
+        "RightFoot": ("LegFoot_fk.R", "LegFoot.R"),
+        "RightToeBase": ("LegToes_fk.R", "LegToes.R", "LegToe_fk.R"),
+    },
+    "AUTO_RIG_PRO": {
+        "Hips": ("c_root_master.x", "c_root.x", "root.x"),
+        "Spine1": ("c_spine_01.x", "spine_01.x"),
+        "Spine2": ("c_spine_02.x", "spine_02.x"),
+        "Chest": ("c_spine_03.x", "spine_03.x"),
+        "Neck1": ("c_neck.x", "neck.x"),
+        "Neck2": (),
+        "Head": ("c_head.x", "head.x"),
+        "Jaw": ("c_jawbone.x",),
+        "LeftEye": ("c_eye.l",),
+        "RightEye": ("c_eye.r",),
+        "LeftShoulder": ("c_shoulder.l",),
+        "LeftArm": ("c_arm_fk.l", "arm_stretch.l"),
+        "LeftForeArm": ("c_forearm_fk.l", "forearm_stretch.l"),
+        "LeftHand": ("c_hand_fk.l", "hand.l"),
+        "LeftHandThumbEnd": ("c_thumb3.l",),
+        "LeftHandMiddleEnd": ("c_middle3.l",),
+        "RightShoulder": ("c_shoulder.r",),
+        "RightArm": ("c_arm_fk.r", "arm_stretch.r"),
+        "RightForeArm": ("c_forearm_fk.r", "forearm_stretch.r"),
+        "RightHand": ("c_hand_fk.r", "hand.r"),
+        "RightHandThumbEnd": ("c_thumb3.r",),
+        "RightHandMiddleEnd": ("c_middle3.r",),
+        "LeftLeg": ("c_thigh_fk.l", "thigh_stretch.l"),
+        "LeftShin": ("c_leg_fk.l", "leg_stretch.l"),
+        "LeftFoot": ("c_foot_fk.l", "foot.l"),
+        "LeftToeBase": ("c_toes_fk.l", "toes_01.l"),
+        "RightLeg": ("c_thigh_fk.r", "thigh_stretch.r"),
+        "RightShin": ("c_leg_fk.r", "leg_stretch.r"),
+        "RightFoot": ("c_foot_fk.r", "foot.r"),
+        "RightToeBase": ("c_toes_fk.r", "toes_01.r"),
+    },
 }
 
 # Core joints required for reliable pose extraction and heading estimation.
@@ -247,12 +311,16 @@ def detect_rig_preset(bone_names: list[str] | set[str]) -> tuple[str, dict[str, 
     best_map: dict[str, str] = {n: "" for n in SOMA_JOINT_NAMES}
     best_score = (-1, -1)
 
-    for pname in ("MIXAMO", "RIGIFY_FK", "RIGIFY_DEF", "VRM", "UE_MANNEQUIN", "SOMA"):
+    for pname in ("MIXAMO", "RIGIFY_FK", "STUDIO_FK", "AUTO_RIG_PRO", "RIGIFY_DEF", "VRM", "UE_MANNEQUIN", "SOMA"):
         mp = build_mapping_for_preset(pname, bset)
         core_hits = sum(1 for k in CORE_SOMA_JOINTS if mp.get(k))
         total_hits = sum(1 for v in mp.values() if v)
-        # Prefer RIGIFY_FK over RIGIFY_DEF when both match equally (FK bones are animator controls)
-        bonus = 1 if pname == "RIGIFY_FK" and "thigh_fk.L" in bset else 0
+        # Prefer FK animator control presets over raw deform bones when both match equally
+        bonus = 1 if (
+            (pname == "RIGIFY_FK" and "thigh_fk.L" in bset)
+            or (pname == "STUDIO_FK" and ("ArmUp_fk.L" in bset or "RIG_root_ctr" in bset))
+            or (pname == "AUTO_RIG_PRO" and "c_thigh_fk.l" in bset)
+        ) else 0
         score = (core_hits, total_hits + bonus)
         if score > best_score:
             best_score = score

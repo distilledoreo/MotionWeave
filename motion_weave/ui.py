@@ -251,7 +251,7 @@ class MW_PT_RigRetargetPanel(Panel):
 
         # One-Click Retarget
         rbox = layout.box()
-        rbox.label(text="One-Click Retarget (Mixamo / Rigify / VRM)", icon="CONSTRAINT_BONE")
+        rbox.label(text="One-Click Retarget (Mixamo / Rigify / Studio / VRM)", icon="CONSTRAINT_BONE")
         rbox.prop(settings, "retarget_source")
         rbox.prop(settings, "retarget_target")
         rbox.prop(settings, "retarget_use_scene_range")
@@ -262,7 +262,7 @@ class MW_PT_RigRetargetPanel(Panel):
         row = rbox.row(align=True)
         row.scale_y = 1.25
         row.operator("mw.retarget_animation", text="Retarget Animation", icon="ANIM_DATA")
-        rbox.operator("mw.switch_rigify_fk", text="Set Active Rigify to FK", icon="BONE_DATA")
+        rbox.operator("mw.switch_rigify_fk", text="Auto-Switch Limbs to FK", icon="BONE_DATA")
 
 
 class MW_PT_BoneMappingPanel(Panel):

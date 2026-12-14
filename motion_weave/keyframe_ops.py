@@ -21,6 +21,7 @@ from .properties import get_active_mapping_dict, sync_bone_mapping_collection
 from .retargeter import (
     apply_soma_clip_to_armature,
     calibrate_rig,
+    ensure_fk_mode,
     extract_soma_pose_at_frame,
     get_generated_keyframe_type,
 )
@@ -289,21 +290,20 @@ class MW_OT_ImportMappingJSON(Operator, ImportHelper):
 
 class MW_OT_SwitchRigifyToFK(Operator):
     bl_idname = "mw.switch_rigify_fk"
-    bl_label = "Set Rigify Limbs to FK"
-    bl_description = "Set IK_FK = 1.0 on Rigify limb property bones so FK animation drives the rig"
+    bl_label = "Set Rig Limbs to FK"
+    bl_description = "Auto-detect and switch IK/FK limb properties to FK mode (Rigify, Studio FK / RIG_*, Auto-Rig Pro)"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         arm_obj = context.active_object
         if arm_obj is None or arm_obj.type != "ARMATURE":
-            self.report({"ERROR"}, "Select a Rigify Armature first.")
+            self.report({"ERROR"}, "Select an Armature first.")
             return {"CANCELLED"}
-        changed = 0
-        for pb in arm_obj.pose.bones:
-            if "IK_FK" in pb:
-                pb["IK_FK"] = 1.0
-                changed += 1
-        self.report({"INFO"}, f"Set IK_FK=1.0 (FK mode) on {changed} Rigify limb controller(s).")
+        settings = context.scene.motion_weave
+        mapping = get_active_mapping_dict(settings, arm_obj)
+        mapped_bones = {b for b in mapping.values() if b}
+        changed = ensure_fk_mode(arm_obj, mapped_bones)
+        self.report({"INFO"}, f"Switched {changed} limb controller(s) to FK mode.")
         return {"FINISHED"}
 
 
@@ -380,6 +380,7 @@ class MW_OT_GenerateInbetweens(Operator):
             auto_apose_compensation=settings.auto_apose_compensation,
             scale_height=settings.scale_height,
         )
+        ensure_fk_mode(arm_obj, mapped_bones)
 
         # Save user's current frame so we can restore it cleanly
         saved_frame = scene.frame_current
@@ -586,11 +587,8 @@ class MW_OT_RetargetAnimation(Operator):
         root_arr = np.stack(root_list, axis=0)
         rot_arr = np.stack(rot_list, axis=0)
 
-        # If target is Rigify FK, ensure IK_FK is switched to FK automatically
-        if dst_preset == "RIGIFY_FK":
-            for pb in dst.pose.bones:
-                if "IK_FK" in pb:
-                    pb["IK_FK"] = 1.0
+        # Auto-switch target rig limb controllers to FK (Rigify, Studio FK / RIG_*, Auto-Rig Pro)
+        ensure_fk_mode(dst, {b for b in dst_map.values() if b})
 
         written = apply_soma_clip_to_armature(
             arm_obj=dst,

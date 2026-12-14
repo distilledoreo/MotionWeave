@@ -145,6 +145,91 @@ def _create_synthetic_rigify_apose_rig(name: str = "Rigify_APose_TestRig") -> bp
     return arm_obj
 
 
+def _create_synthetic_sophia_studio_rig(name: str = "Sophia_Studio_TestRig") -> bpy.types.Object:
+    """Create a Sophia-style constrained studio FK rig:
+    - Child proportions: root at 0.601m, ankle at 0.043m, toes at 0.007m
+    - T-pose rest (+X left arm, -X right arm, -Y forward, +Z up)
+    - Driven ik_fk switches where 0.0 = FK and 1.0 = IK (opposite of Rigify!)
+    - use_inherit_rotation = False on ArmUp_fk.L/.R to exercise constraint-aware convert_space() solver
+    """
+    arm_data = bpy.data.armatures.new(name)
+    arm_obj = bpy.data.objects.new(name, arm_data)
+    bpy.context.collection.objects.link(arm_obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+    spec = [
+        ("RIG_root_ctr", None, (0.0, 0.0, 0.601), (0.0, 0.0, 0.67)),
+        ("Pelvis", "RIG_root_ctr", (0.0, 0.0, 0.601), (0.0, 0.0, 0.56)),
+        ("RIG_spine01_ctr", "RIG_root_ctr", (0.0, 0.0, 0.67), (0.0, 0.0, 0.75)),
+        ("RIG_spine02_ctr", "RIG_spine01_ctr", (0.0, 0.0, 0.75), (0.0, 0.0, 0.83)),
+        ("RIG_spine03_ctr", "RIG_spine02_ctr", (0.0, 0.0, 0.83), (0.0, 0.0, 0.92)),
+        ("Neck", "RIG_spine03_ctr", (0.0, 0.0, 0.92), (0.0, 0.0, 0.98)),
+        ("Head", "Neck", (0.0, 0.0, 0.98), (0.0, 0.0, 1.15)),
+        ("ArmClavicle.L", "RIG_spine03_ctr", (0.02, 0.0, 0.89), (0.10, 0.0, 0.89)),
+        ("ArmUp_fk.L", "ArmClavicle.L", (0.10, 0.0, 0.89), (0.28, 0.0, 0.89)),
+        ("ArmLow_fk.L", "ArmUp_fk.L", (0.28, 0.0, 0.89), (0.44, 0.0, 0.89)),
+        ("ArmWrist_fk.L", "ArmLow_fk.L", (0.44, 0.0, 0.89), (0.52, 0.0, 0.89)),
+        ("ArmClavicle.R", "RIG_spine03_ctr", (-0.02, 0.0, 0.89), (-0.10, 0.0, 0.89)),
+        ("ArmUp_fk.R", "ArmClavicle.R", (-0.10, 0.0, 0.89), (-0.28, 0.0, 0.89)),
+        ("ArmLow_fk.R", "ArmUp_fk.R", (-0.28, 0.0, 0.89), (-0.44, 0.0, 0.89)),
+        ("ArmWrist_fk.R", "ArmLow_fk.R", (-0.44, 0.0, 0.89), (-0.52, 0.0, 0.89)),
+        ("LegUp_fk.L", "Pelvis", (0.06, 0.0, 0.56), (0.06, 0.0, 0.30)),
+        ("LegLow_fk.L", "LegUp_fk.L", (0.06, 0.0, 0.30), (0.06, 0.0, 0.043)),
+        ("LegFoot_fk.L", "LegLow_fk.L", (0.06, 0.0, 0.043), (0.06, -0.09, 0.007)),
+        ("LegToes_fk.L", "LegFoot_fk.L", (0.06, -0.09, 0.007), (0.06, -0.14, 0.007)),
+        ("LegUp_fk.R", "Pelvis", (-0.06, 0.0, 0.56), (-0.06, 0.0, 0.30)),
+        ("LegLow_fk.R", "LegUp_fk.R", (-0.06, 0.0, 0.30), (-0.06, 0.0, 0.043)),
+        ("LegFoot_fk.R", "LegLow_fk.R", (-0.06, 0.0, 0.043), (-0.06, -0.09, 0.007)),
+        ("LegToes_fk.R", "LegFoot_fk.R", (-0.06, -0.09, 0.007), (-0.06, -0.14, 0.007)),
+        # Deform bones driven by FK/IK switch + option controller bones
+        ("ArmUp.L", "ArmClavicle.L", (0.10, 0.0, 0.89), (0.28, 0.0, 0.89)),
+        ("ArmUp.R", "ArmClavicle.R", (-0.10, 0.0, 0.89), (-0.28, 0.0, 0.89)),
+        ("LegUp.L", "Pelvis", (0.06, 0.0, 0.56), (0.06, 0.0, 0.30)),
+        ("LegUp.R", "Pelvis", (-0.06, 0.0, 0.56), (-0.06, 0.0, 0.30)),
+        ("RIG_arm_option_ctr.L", None, (0.2, 0.0, 0.9), (0.25, 0.0, 0.9)),
+        ("RIG_arm_option_ctr.R", None, (-0.2, 0.0, 0.9), (-0.25, 0.0, 0.9)),
+        ("RIG_leg_option_ctr.L", None, (0.2, 0.0, 0.2), (0.25, 0.0, 0.2)),
+        ("RIG_leg_option_ctr.R", None, (-0.2, 0.0, 0.2), (-0.25, 0.0, 0.2)),
+    ]
+    created = {}
+    for bname, pname, head, tail in spec:
+        b = eb.new(bname)
+        b.head = Vector(head)
+        b.tail = Vector(tail)
+        if pname:
+            b.parent = created[pname]
+        if bname in ("ArmUp_fk.L", "ArmUp_fk.R"):
+            b.use_inherit_rotation = False
+        created[bname] = b
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Wire Sophia-style inverted ik_fk drivers: ik_fk == 0.0 -> FK influence 1.0, ik_fk == 1.0 -> FK influence 0.0
+    for opt_name, def_name, fk_name in (
+        ("RIG_arm_option_ctr.L", "ArmUp.L", "ArmUp_fk.L"),
+        ("RIG_arm_option_ctr.R", "ArmUp.R", "ArmUp_fk.R"),
+        ("RIG_leg_option_ctr.L", "LegUp.L", "LegUp_fk.L"),
+        ("RIG_leg_option_ctr.R", "LegUp.R", "LegUp_fk.R"),
+    ):
+        arm_obj.pose.bones[opt_name]["ik_fk"] = 1.0  # Start in IK mode so MotionWeave MUST detect & switch to 0.0!
+        con = arm_obj.pose.bones[def_name].constraints.new("COPY_ROTATION")
+        con.target = arm_obj
+        con.subtarget = fk_name
+        drv = con.driver_add("influence").driver
+        drv.type = "SCRIPTED"
+        var = drv.variables.new()
+        var.name = "sw"
+        var.targets[0].id = arm_obj
+        var.targets[0].data_path = f'pose.bones["{opt_name}"]["ik_fk"]'
+        drv.expression = "1.0 - sw"
+
+    bpy.context.view_layer.update()
+    return arm_obj
+
+
 def run_all_tests() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
@@ -235,6 +320,48 @@ def run_all_tests() -> None:
     rig_p35 = extract_soma_pose_at_frame(bpy.context, rig_calib, 35)
     np.testing.assert_allclose(rig_p35.root_pos, after_p35.root_pos, atol=0.05)
     print("[PASS] One-Click Retarget SOMA -> Rigify A-Pose FK (auto IK_FK switch + A-pose comp)")
+
+    # 7b. Test Sophia-style Constrained Studio FK Rig (0.601m child proportions, inverted ik_fk=0.0->FK, use_inherit_rotation=False)
+    sophia_obj = _create_synthetic_sophia_studio_rig("Sophia_Studio_TestRig")
+    det_s, mp_s, core_s = detect_rig_preset([b.name for b in sophia_obj.data.bones])
+    assert det_s == "STUDIO_FK" and core_s == 11, f"Sophia Studio FK detect failed: {det_s}, {core_s}"
+
+    # Retarget SOMA -> Sophia (auto-detects & switches ik_fk from 1.0 -> 0.0 AND uses constraint-aware convert_space!)
+    settings.retarget_source = soma_obj
+    settings.retarget_target = sophia_obj
+    res = bpy.ops.mw.retarget_animation()
+    assert res == {"FINISHED"}
+    assert sophia_obj.pose.bones["RIG_arm_option_ctr.L"]["ik_fk"] == 0.0, "Failed to auto-detect inverted ik_fk=0.0 -> FK!"
+    assert sophia_obj.pose.bones["RIG_leg_option_ctr.L"]["ik_fk"] == 0.0
+    print("[PASS] One-Click Retarget SOMA -> Sophia Studio FK (auto inverted ik_fk=0.0 + constraint solver)")
+
+    # Apply LOW_CROUCH preset directly to Sophia & verify rig-native grounding puts her shoes on z=0 (0.007m toe clearance!)
+    bpy.ops.object.select_all(action="DESELECT")
+    sophia_obj.select_set(True)
+    bpy.context.view_layer.objects.active = sophia_obj
+    sophia_obj.animation_data_clear()
+    bpy.ops.mw.auto_detect_mapping()
+
+    bpy.context.scene.frame_set(1)
+    settings.offline_pose_preset = "WAVE_GREETING"
+    assert bpy.ops.mw.apply_offline_preset() == {"FINISHED"}
+
+    bpy.context.scene.frame_set(30)
+    settings.offline_pose_preset = "LOW_CROUCH"
+    assert bpy.ops.mw.apply_offline_preset() == {"FINISHED"}
+    bpy.context.view_layer.update()
+    # Check Sophia's lowest foot/toe clearance matches rest clearance (grounded cleanly at z=0, not adult SOMA floor!)
+    min_toe_z = min(
+        (sophia_obj.matrix_world @ sophia_obj.pose.bones["LegToes_fk.L"].head).z,
+        (sophia_obj.matrix_world @ sophia_obj.pose.bones["LegToes_fk.R"].head).z,
+        (sophia_obj.matrix_world @ sophia_obj.pose.bones["LegFoot_fk.L"].head).z,
+        (sophia_obj.matrix_world @ sophia_obj.pose.bones["LegFoot_fk.R"].head).z,
+    )
+    assert -0.015 <= min_toe_z <= 0.05, f"Sophia crouch foot grounding off: min_toe_z={min_toe_z:.4f}"
+
+    # Direct AI In-Betweening on Sophia's constrained studio rig!
+    assert bpy.ops.mw.generate_inbetweens() == {"FINISHED"}
+    print(f"[PASS] Direct AI In-Betweening + Rig-Native Grounding on Sophia Studio FK (min_toe_z={min_toe_z:.4f}m): {settings.last_status_message}")
 
     # 8. Test Clear Generated preserves user keyframes on SOMA
     bpy.ops.object.select_all(action="DESELECT")

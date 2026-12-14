@@ -117,16 +117,25 @@ def calibrate_rig(
         rest_pos_soma[jname] = R_BLENDER_TO_SOMA @ p_b
         rest_rot_soma[jname] = R_BLENDER_TO_SOMA @ r_b
 
-    # Estimate floor Z and hip height in Blender meters
-    foot_zs = []
-    for fj in ("LeftToeBase", "RightToeBase", "LeftFoot", "RightFoot"):
-        if fj in rest_pos_blender:
-            foot_zs.append(float(rest_pos_blender[fj][2]))
-    # Account for ankle height (~0.075m) if only Foot and no ToeBase mapped
-    if "LeftToeBase" in rest_pos_blender or "RightToeBase" in rest_pos_blender:
-        rig_floor_z = min(foot_zs) - 0.024 if foot_zs else 0.0
-    elif foot_zs:
-        rig_floor_z = min(foot_zs) - 0.075
+    # Estimate floor Z and hip height in Blender meters (handles adult, child, and stylized proportions)
+    hips_z_raw = float(rest_pos_blender["Hips"][2]) if "Hips" in rest_pos_blender else SOMA_DEFAULT_HIP_HEIGHT
+    foot_zs = [
+        float(rest_pos_blender[fj][2])
+        for fj in ("LeftToeBase", "RightToeBase", "LeftFoot", "RightFoot")
+        if fj in rest_pos_blender
+    ]
+    if foot_zs:
+        min_foot_z = min(foot_zs)
+        approx_height = max(0.2, hips_z_raw - min_foot_z)
+        approx_scale = approx_height / SOMA_DEFAULT_HIP_HEIGHT
+        has_toes = ("LeftToeBase" in rest_pos_blender) or ("RightToeBase" in rest_pos_blender)
+        default_clearance = (0.024 if has_toes else 0.075) * approx_scale
+        # If the character rests on the ground plane (z ~= 0), don't push floor below arm_obj origin Z
+        arm_origin_z = float(arm_world.translation.z)
+        if arm_origin_z - 0.02 <= min_foot_z <= arm_origin_z + default_clearance * 1.5:
+            rig_floor_z = arm_origin_z
+        else:
+            rig_floor_z = min_foot_z - default_clearance
     else:
         rig_floor_z = float(arm_world.translation.z)
 
@@ -255,6 +264,89 @@ def _np_mat3_to_blender(m: np.ndarray) -> Matrix:
     )
 
 
+def ensure_fk_mode(arm_obj: bpy.types.Object, mapped_bones: set[str] | None = None) -> int:
+    """Switch limb IK/FK controllers to FK mode across Rigify, Studio FK (RIG_*), and Auto-Rig Pro.
+
+    Auto-detects whether 0.0 or 1.0 activates FK by probing COPY_ROTATION / COPY_TRANSFORMS
+    constraints targeting any mapped FK bone; falls back to standard conventions otherwise.
+    """
+    fk_targets = {b for b in (mapped_bones or set()) if "fk" in b.lower()}
+    # Build lookup of constraints that read from mapped FK bones (e.g. ArmUp.L -> ArmUp_fk.L)
+    fk_driven_constraints: list[tuple[str, bpy.types.Constraint]] = []
+    if fk_targets:
+        for pb in arm_obj.pose.bones:
+            for con in pb.constraints:
+                if con.type in ("COPY_ROTATION", "COPY_TRANSFORMS") and getattr(con, "subtarget", "") in fk_targets:
+                    fk_driven_constraints.append((con.subtarget, con))
+
+    switch_prop_names = ("ik_fk", "ik_fk_switch", "fk_ik")
+    changed = 0
+
+    for pb in arm_obj.pose.bones:
+        for key in list(pb.keys()):
+            low = key.lower()
+            if low not in switch_prop_names:
+                continue
+            if not isinstance(pb[key], (int, float)):
+                continue
+
+            # Try to find a constraint on the matching side/limb driven by this switch bone
+            pb_low = pb.name.lower()
+            side_hint = ".l" if pb_low.endswith(".l") or "_l" in pb_low else (".r" if pb_low.endswith(".r") or "_r" in pb_low else "")
+            limb_hint = "arm" if "arm" in pb_low else ("leg" if ("leg" in pb_low or "thigh" in pb_low) else "")
+
+            matched_cons = []
+            for sub, con in fk_driven_constraints:
+                sub_low = sub.lower()
+                if side_hint and side_hint not in sub_low:
+                    continue
+                if limb_hint == "arm" and not any(k in sub_low for k in ("arm", "hand", "wrist")):
+                    continue
+                if limb_hint == "leg" and not any(k in sub_low for k in ("leg", "thigh", "shin", "foot")):
+                    continue
+                matched_cons.append(con)
+
+            if matched_cons:
+                # Probe 0.0 vs 1.0 and pick whichever maximizes FK constraint influence!
+                best_val = 1.0 if low != "fk_ik" else 0.0
+                best_inf = -1.0
+                for cand in (0.0, 1.0):
+                    pb[key] = cand
+                    bpy.context.view_layer.update()
+                    inf = sum(float(c.influence) for c in matched_cons)
+                    if inf > best_inf:
+                        best_inf = inf
+                        best_val = cand
+                pb[key] = best_val
+                bpy.context.view_layer.update()
+            else:
+                # Standard fallback: Rigify IK_FK=1.0 -> FK, Auto-Rig Pro ik_fk_switch=1.0 -> FK, fk_ik=0.0 -> FK
+                pb[key] = 0.0 if low == "fk_ik" else 1.0
+            changed += 1
+
+    if changed:
+        bpy.context.view_layer.update()
+    return changed
+
+
+def _rig_needs_constraint_solver(arm_obj: bpy.types.Object, mapped_bone_names: set[str]) -> bool:
+    """Return True if any mapped bone or ancestor has constraints or non-inherited rotation."""
+    bones = arm_obj.data.bones
+    pose_bones = arm_obj.pose.bones
+    checked: set[str] = set()
+    for bname in mapped_bone_names:
+        b = bones.get(bname)
+        while b is not None and b.name not in checked:
+            checked.add(b.name)
+            if b.parent is not None and (not b.use_inherit_rotation):
+                return True
+            pb = pose_bones.get(b.name)
+            if pb is not None and len(pb.constraints) > 0:
+                return True
+            b = b.parent
+    return False
+
+
 def get_generated_keyframe_type() -> str:
     """Return 'GENERATED' on Blender 4.1+ or 'JITTER' on Blender 3.6-4.0."""
     try:
@@ -316,6 +408,8 @@ def apply_soma_clip_to_armature(
     bone_to_soma_entry: dict[str, tuple[int, str]] = {
         bname: (j, jname) for j, jname, bname in calib.ordered_mapped_joints
     }
+    mapped_bone_names = set(bone_to_soma_entry.keys())
+    use_constraint_solver = _rig_needs_constraint_solver(arm_obj, mapped_bone_names)
 
     # Track previous frame rotations per bone to avoid 360° quaternion flips / Euler jumps
     prev_quats: dict[str, Quaternion] = {}
@@ -325,13 +419,73 @@ def apply_soma_clip_to_armature(
     written_frames: list[int] = []
     step = max(1, int(frame_step))
 
+    def _write_bone_transform(pb: bpy.types.PoseBone, q_basis: Quaternion, t_basis: Vector | None, frame: int) -> None:
+        bname = pb.name
+        if bname in prev_quats and q_basis.dot(prev_quats[bname]) < 0.0:
+            q_basis = -q_basis
+        prev_quats[bname] = q_basis.copy()
+
+        if pb.rotation_mode == "QUATERNION":
+            pb.rotation_quaternion = q_basis
+            pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+        elif pb.rotation_mode == "AXIS_ANGLE":
+            axis, ang = q_basis.to_axis_angle()
+            pb.rotation_axis_angle = (ang, axis.x, axis.y, axis.z)
+            pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+        else:
+            eul = (
+                q_basis.to_euler(pb.rotation_mode, prev_eulers[bname])
+                if bname in prev_eulers
+                else q_basis.to_euler(pb.rotation_mode)
+            )
+            prev_eulers[bname] = eul.copy()
+            pb.rotation_euler = eul
+            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+        if t_basis is not None:
+            pb.location = t_basis
+            pb.keyframe_insert(data_path="location", frame=frame)
+
     for i, frame in enumerate(frames):
         if skip_endpoints and (i == 0 or i == num_frames - 1):
             continue
         if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
             continue
 
-        # Compute world-space pose matrices top-down for every bone in this frame
+        if use_constraint_solver:
+            # Constraint-aware solver using Blender's convert_space() top-down.
+            # Handles Child Of, Copy Rotation, MCH helper bones, and use_inherit_rotation=False!
+            for soma_idx, soma_name, bname in calib.ordered_mapped_joints:
+                pb = pose_bones[bname]
+                basis_m = calib.bone_to_soma_basis[soma_name]
+
+                r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
+                r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
+                r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
+
+                target_pose_mat = r_arm_target.to_4x4()
+                if soma_idx == 0:
+                    p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
+                    p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
+                    target_pose_mat.translation = calib.arm_world_inv @ p_world
+                else:
+                    target_pose_mat.translation = pb.matrix.translation
+
+                local_mat = arm_obj.convert_space(
+                    pose_bone=pb,
+                    matrix=target_pose_mat,
+                    from_space="POSE",
+                    to_space="LOCAL",
+                )
+                q_basis = local_mat.to_quaternion().normalized()
+                t_basis = local_mat.to_translation() if soma_idx == 0 else None
+                _write_bone_transform(pb, q_basis, t_basis, frame)
+                bpy.context.view_layer.update()
+
+            written_frames.append(frame)
+            continue
+
+        # Fast analytical top-down path for unconstrained rigs (SOMA, Mixamo, standard deform rigs)
         pose_mats_arm: dict[str, Matrix] = {}
 
         for bone in all_bones_ordered:
@@ -345,14 +499,12 @@ def apply_soma_clip_to_armature(
 
             entry = bone_to_soma_entry.get(bname)
             if entry is None:
-                # Unmapped bone keeps its current pose_basis (usually identity)
                 pose_mats_arm[bname] = m_base @ pb.matrix_basis
                 continue
 
             soma_idx, soma_name = entry
             basis_m = calib.bone_to_soma_basis[soma_name]
 
-            # Desired bone rotation in SOMA Y-up -> Blender World -> Armature space
             r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
             r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
             r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
@@ -361,40 +513,16 @@ def apply_soma_clip_to_armature(
             r_basis = m_base_rot.inverted() @ r_arm_target
             q_basis = r_basis.to_quaternion().normalized()
 
-            # Sign continuity with previous frame
-            if bname in prev_quats and q_basis.dot(prev_quats[bname]) < 0.0:
-                q_basis = -q_basis
-            prev_quats[bname] = q_basis.copy()
-
-            # Root translation (Hips only)
-            t_basis = Vector((0.0, 0.0, 0.0))
+            t_basis = None
             if soma_idx == 0:
                 p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
                 p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
                 p_arm_target = calib.arm_world_inv @ p_world
                 t_basis = m_base.inverted() @ p_arm_target
 
-            # Compose resulting armature-space pose matrix for children
-            m_basis = Matrix.Translation(t_basis) @ q_basis.to_matrix().to_4x4()
+            m_basis = Matrix.Translation(t_basis or Vector((0.0, 0.0, 0.0))) @ q_basis.to_matrix().to_4x4()
             pose_mats_arm[bname] = m_base @ m_basis
-
-            # Apply and keyframe respecting the bone's rotation_mode
-            if pb.rotation_mode == "QUATERNION":
-                pb.rotation_quaternion = q_basis
-                pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
-            elif pb.rotation_mode == "AXIS_ANGLE":
-                axis, ang = q_basis.to_axis_angle()
-                pb.rotation_axis_angle = (ang, axis.x, axis.y, axis.z)
-                pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
-            else:
-                eul = q_basis.to_euler(pb.rotation_mode, prev_eulers.get(bname)) if bname in prev_eulers else q_basis.to_euler(pb.rotation_mode)
-                prev_eulers[bname] = eul.copy()
-                pb.rotation_euler = eul
-                pb.keyframe_insert(data_path="rotation_euler", frame=frame)
-
-            if soma_idx == 0:
-                pb.location = t_basis
-                pb.keyframe_insert(data_path="location", frame=frame)
+            _write_bone_transform(pb, q_basis, t_basis, frame)
 
         written_frames.append(frame)
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 bl_info = {
     "name": "MotionWeave — AI Motion In-Betweening",
     "author": "MotionWeave Contributors",
-    "version": (1, 2, 0),
+    "version": (1, 2, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MotionWeave",
     "description": "Free, customizable local AI motion in-betweening (MotionBricks) + built-in offline Text & Image-to-Pose (LFM3-VL-2B)",

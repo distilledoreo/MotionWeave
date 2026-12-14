@@ -27,11 +27,18 @@
 - **Direct API / Local Server (Optional):** Also supports **Ollama / LM Studio / OpenAI / OpenRouter**, **Google Gemini API**, and **Anthropic Claude API** via Python stdlib `urllib`.
 - **Anatomical Solver + Offline Pose Library:** Enforces human joint limits, auto-grounds the lowest foot onto the floor via FK, and includes 7 zero-AI presets (*Relaxed Stand, Athletic Ready, Low Stealth Crouch, Martial Arts Guard, Friendly Wave, Airborne Jump, Seated Pose*) + **Mirror Pose (L/R)**.
 
-### 3. Built-In SOMA Rig & One-Click Retargeting
+### 3. Built-In SOMA Rig & Universal Retargeting
 - **Create SOMA Rig** (+ optional proxy mannequin mesh) and **Demo Poses** (frames 1, 35, 70) to test in 10 seconds.
-- Auto-detection, height normalization, and **automatic A-pose arm compensation** for **SOMA**, **Mixamo** (including `0.01`-scaled FBX rigs), **Rigify (FK Controls & DEF/Metarig)** with automatic `IK_FK` switching, **VRM / Unity Humanoid**, and **Unreal Mannequin**.
-- Works both for **direct in-place AI generation** on your character rig and **one-click Source → Target retargeting**.
-- Editable 30-joint **Bone Mapping** panel with **Save/Load JSON** for custom skeletons.
+- Auto-detection, proportional height scaling, **rig-native auto-grounding** (handles adult, child, stylized, or giant rigs accurately), and **automatic A-pose arm compensation** for:
+  - **SOMA** (native 30-joint)
+  - **Mixamo** (including `0.01`-scaled FBX imports)
+  - **Rigify** (FK Controls & DEF/Metarig)
+  - **Studio FK (`RIG_*_ctr`)** custom character control rigs (e.g. `RIG_root_ctr`, `ArmUp_fk.L`, `LegUp_fk.L`)
+  - **Auto-Rig Pro (`c_*_fk`)**
+  - **VRM / Unity Humanoid** & **Unreal Mannequin**
+- **Smart IK/FK Auto-Probing:** Automatically detects whether `0.0` or `1.0` activates FK on `IK_FK` / `ik_fk` / `ik_fk_switch` / `fk_ik` limb controllers by inspecting driven constraints.
+- **Constraint-Aware `convert_space()` Solver:** Automatically switches from the fast analytical solver to Blender's constraint-aware solver when a rig uses `use_inherit_rotation = False`, `Child Of`, `Copy Rotation`, or `MCH` helper bones.
+- Works both for **direct in-place AI generation / Text-to-Pose** on your character rig and **one-click Source → Target retargeting**, plus an editable 30-joint **Bone Mapping** panel with **Save/Load JSON** for any custom skeleton.
 
 ---
 

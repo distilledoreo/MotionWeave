@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "motion_weave"
-version = "1.2.0"
+version = "1.2.1"
 name = "MotionWeave — AI Motion In-Betweening"
 tagline = "Local AI motion in-betweening (MotionBricks) + built-in offline Text & Image-to-Pose (LFM3-VL-2B)"
 maintainer = "MotionWeave Contributors"

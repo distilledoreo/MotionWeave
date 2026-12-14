@@ -25,7 +25,12 @@ from .model_manager import (
 )
 from .preferences import get_addon_prefs
 from .properties import get_active_mapping_dict
-from .retargeter import apply_soma_clip_to_armature, calibrate_rig, extract_soma_pose_at_frame
+from .retargeter import (
+    apply_soma_clip_to_armature,
+    calibrate_rig,
+    ensure_fk_mode,
+    extract_soma_pose_at_frame,
+)
 from .soma_math import heading_from_hip_positions, fk_soma_world_positions
 from .soma_constants import SOMA_LEFT_LEG_INDEX, SOMA_RIGHT_LEG_INDEX
 
@@ -50,6 +55,9 @@ def _apply_anatomical_dict_to_current_frame(
         auto_apose_compensation=settings.auto_apose_compensation,
         scale_height=settings.scale_height,
     )
+
+    # Ensure limb IK/FK switches are in FK mode (Rigify, Studio FK / Sophia, Auto-Rig Pro)
+    ensure_fk_mode(arm_obj, {b for b in mapping.values() if b})
 
     frame = scene.frame_current
     base_xz = (0.0, 0.0)
@@ -80,6 +88,48 @@ def _apply_anatomical_dict_to_current_frame(
         skip_endpoints=False,
         frame_step=1,
     )
+
+    # Rig-native auto-grounding: measure this character's OWN actual foot/toe bones
+    # against their rest-pose floor clearances (works cleanly for child, stylized, or giant rigs!)
+    root_in = pose_dict.get("root", {}) if isinstance(pose_dict.get("root"), dict) else {}
+    hh = root_in.get("hips_height", "auto")
+    if isinstance(hh, str) and hh.strip().lower() == "auto":
+        bpy.context.view_layer.update()
+        foot_joints = ("LeftFoot", "RightFoot", "LeftToeBase", "RightToeBase")
+        diffs = []
+        for fj in foot_joints:
+            bname = mapping.get(fj, "")
+            if not bname or bname not in arm_obj.data.bones:
+                continue
+            rest_b = arm_obj.data.bones[bname]
+            pb = arm_obj.pose.bones[bname]
+            rest_head_z = (calib.arm_world_mat @ rest_b.head_local).z
+            rest_tail_z = (calib.arm_world_mat @ rest_b.tail_local).z
+            cur_head_z = (calib.arm_world_mat @ pb.head).z
+            cur_tail_z = (calib.arm_world_mat @ pb.tail).z
+            diffs.append(cur_head_z - rest_head_z)
+            diffs.append(cur_tail_z - rest_tail_z)
+        if diffs:
+            z_delta = -min(diffs)
+            if abs(z_delta) > 1e-4:
+                hips_pb = arm_obj.pose.bones[mapping["Hips"]]
+                w_mat = calib.arm_world_mat @ hips_pb.matrix
+                w_mat.translation.z += z_delta
+                p_mat = calib.arm_world_inv @ w_mat
+                loc_mat = arm_obj.convert_space(
+                    pose_bone=hips_pb, matrix=p_mat, from_space="POSE", to_space="LOCAL"
+                )
+                hips_pb.location = loc_mat.to_translation()
+                hips_pb.keyframe_insert(data_path="location", frame=frame)
+                # Keep the re-keyed location tagged as permanent user KEYFRAME
+                action = arm_obj.animation_data.action if arm_obj.animation_data else None
+                if action is not None:
+                    for fc in action.fcurves:
+                        if fc.data_path == f'pose.bones["{hips_pb.name}"].location':
+                            for kp in fc.keyframe_points:
+                                if abs(kp.co.x - frame) < 0.01:
+                                    kp.type = "KEYFRAME"
+
     scene.frame_set(frame)
 
 
