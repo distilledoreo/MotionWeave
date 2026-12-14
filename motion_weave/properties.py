@@ -257,11 +257,24 @@ class MW_SceneSettings(PropertyGroup):
     detected_rig_label: StringProperty(default="")
     mapped_armature_name: StringProperty(default="")
 
-    # --- Text-to-Pose & Offline Pose Library ---
+    # --- Text-to-Pose, Image-to-Pose & Offline Pose Library ---
     pose_prompt: StringProperty(
         name="Pose Prompt",
         description="Describe a pose (or refinement), e.g. 'low stealth crouch, arms out for balance, looking left'",
         default="",
+    )
+
+    pose_reference_image: StringProperty(
+        name="Reference Image",
+        description="Optional photo, sketch, or screenshot for built-in LFM3-VL-2B Image-to-Pose",
+        default="",
+        subtype="FILE_PATH",
+    )
+
+    pose_enable_thinking: BoolProperty(
+        name="Deep Reasoning (<think>)",
+        description="Allow built-in LFM3-VL-2B to reason briefly before emitting JSON (slower, better on tricky poses)",
+        default=False,
     )
 
     pose_keep_root_anchor: BoolProperty(

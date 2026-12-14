@@ -22,7 +22,10 @@ SOFTWARE.
 
 ---
 
-Third-Party Model Notice:
-The downloadable NVIDIA MotionBricks SOMA ONNX model weights are provided by
-NVIDIA Corporation and are governed by the NVIDIA Open Model Agreement:
-https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/
+Third-Party Model Notices:
+- The downloadable NVIDIA MotionBricks SOMA ONNX weights are provided by NVIDIA
+  Corporation under the NVIDIA Open Model Agreement:
+  https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/
+- The optional downloadable LiquidAI/LFM3-VL-2B-ONNX weights are provided by
+  Liquid AI under the LFM 1.0 Open License:
+  https://huggingface.co/LiquidAI/LFM3-VL-2B-ONNX/blob/main/LICENSE

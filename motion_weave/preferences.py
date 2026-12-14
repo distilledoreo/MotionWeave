@@ -13,6 +13,8 @@ from .model_manager import (
     default_cache_dir,
     get_available_providers,
     is_onnxruntime_available,
+    is_tokenizers_available,
+    resolve_lfm3_vlm_dir,
     resolve_model_path,
 )
 from .soma_constants import MODEL_VARIANTS
@@ -83,16 +85,25 @@ class MW_AddonPreferences(AddonPreferences):
         subtype="FILE_PATH",
     )
 
-    # --- Optional LLM Settings for Text-to-Pose ---
+    # --- Built-In LFM3-VL-2B & External LLM Settings for Text/Image-to-Pose ---
     llm_provider: EnumProperty(
-        name="LLM Backend",
-        description="Optional API or local server for direct 'Pose from Text' (clipboard workflow works without any API)",
+        name="Pose AI Backend",
+        description="Model backend for Text-to-Pose and Image-to-Pose (clipboard workflow works with any web LLM)",
         items=[
-            ("OPENAI_COMPAT", "OpenAI-Compatible (Ollama / OpenAI / OpenRouter)", "Works with local Ollama, LM Studio, OpenAI, OpenRouter, etc."),
+            (
+                "BUILTIN_LFM3",
+                "Built-In LFM3-VL-2B ONNX (Offline + Image-to-Pose)",
+                "Runs LiquidAI/LFM3-VL-2B-ONNX locally inside Blender on ONNX Runtime — zero Ollama or API key needed",
+            ),
+            (
+                "OPENAI_COMPAT",
+                "OpenAI-Compatible (Ollama / OpenAI / OpenRouter)",
+                "Works with local Ollama, LM Studio, OpenAI, OpenRouter, etc.",
+            ),
             ("GEMINI", "Google Gemini API", "Google Gemini models (e.g. gemini-2.5-pro, gemini-2.5-flash)"),
             ("ANTHROPIC", "Anthropic Claude API", "Anthropic Claude models (e.g. claude-sonnet-4-5)"),
         ],
-        default="OPENAI_COMPAT",
+        default="BUILTIN_LFM3",
     )
 
     llm_base_url: StringProperty(
@@ -168,16 +179,30 @@ class MW_AddonPreferences(AddonPreferences):
         cfg.prop(self, "custom_cache_dir")
         cfg.label(text=f"Default cache: {default_cache_dir()}", icon="FILE_FOLDER")
 
-        # 3. Optional Text-to-Pose LLM Configuration
+        # 3. Text & Image-to-Pose AI Configuration
         llm_box = layout.box()
-        llm_box.label(text="Text-to-Pose LLM Settings (Optional — Clipboard Works Without API)", icon="TEXT")
+        llm_box.label(text="Text & Image-to-Pose Backend (Built-In LFM3-VL-2B or External API)", icon="TEXT")
         llm_box.prop(self, "llm_provider")
-        defaults = PROVIDER_DEFAULTS.get(self.llm_provider, PROVIDER_DEFAULTS["OPENAI_COMPAT"])
-        llm_box.prop(self, "llm_base_url")
-        llm_box.prop(self, "llm_model")
-        llm_box.label(text=f"Defaults: {defaults['base_url']} | {defaults['model']}", icon="INFO")
-        llm_box.prop(self, "llm_api_key")
-        llm_box.prop(self, "llm_temperature")
+
+        if self.llm_provider == "BUILTIN_LFM3":
+            vlm_dir = resolve_lfm3_vlm_dir(self.custom_cache_dir)
+            tok_ok, tok_ver = is_tokenizers_available(self.custom_cache_dir)
+            vrow = llm_box.row(align=True)
+            if vlm_dir is not None and tok_ok:
+                vrow.label(text=f"Built-In LFM3-VL-2B Q4 Ready (tokenizers v{tok_ver})", icon="CHECKMARK")
+                vrow.operator("mw.unload_vlm", text="Unload RAM", icon="TRASH")
+            else:
+                vrow.label(text="Built-In LFM3-VL-2B (~1.69 GB): Not downloaded", icon="INFO")
+                vrow.operator("mw.download_lfm3_vlm", text="Download LFM3-VL-2B", icon="IMPORT")
+            llm_box.prop(self, "llm_temperature")
+        else:
+            defaults = PROVIDER_DEFAULTS.get(self.llm_provider, PROVIDER_DEFAULTS["OPENAI_COMPAT"])
+            llm_box.prop(self, "llm_base_url")
+            llm_box.prop(self, "llm_model")
+            llm_box.label(text=f"Defaults: {defaults['base_url']} | {defaults['model']}", icon="INFO")
+            llm_box.prop(self, "llm_api_key")
+            llm_box.prop(self, "llm_temperature")
+
         row = llm_box.row(align=True)
         row.operator("mw.copy_system_prompt", text="Copy System Prompt to Clipboard", icon="COPYDOWN")
 

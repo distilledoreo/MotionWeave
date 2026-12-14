@@ -190,20 +190,30 @@ def _clamp(val: Any, lo: float, hi: float, clamp_enabled: bool = True) -> float:
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Robustly parse a JSON pose object from raw LLM output (handles markdown fences & prose)."""
+    """Robustly parse the first complete JSON pose object from raw LLM output."""
     raw = text.strip()
     # Strip markdown code fences if present
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         raw = fence.group(1).strip()
-    else:
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            raw = raw[start : end + 1]
+
+    start = raw.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found in model output.")
+    candidate = raw[start:]
     # Remove trailing commas before } or ] (common LLM slip)
-    raw = re.sub(r",\s*([}\]])", r"\1", raw)
-    data = json.loads(raw)
+    candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+
+    decoder = json.JSONDecoder()
+    try:
+        data, _ = decoder.raw_decode(candidate)
+    except json.JSONDecodeError:
+        # Fallback: slice up to last '}'
+        end = candidate.rfind("}")
+        if end == -1:
+            raise
+        data = json.loads(candidate[: end + 1])
+
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object describing the pose.")
     return data

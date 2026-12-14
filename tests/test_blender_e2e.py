@@ -329,7 +329,48 @@ def run_all_tests() -> None:
     assert res == {"FINISHED"}
     print("[PASS] Text-to-Pose Clipboard JSON + Offline Preset + Mirror + MotionBricks In-Betweening:", settings.last_status_message)
 
-    # 11. Test Bone Mapping JSON Export / Import
+    # 11. Test Built-In LFM3-VL-2B ONNX: real Text-to-Pose + Image-to-Pose + MotionBricks In-Betweening!
+    from motion_weave.model_manager import resolve_lfm3_vlm_dir
+
+    if resolve_lfm3_vlm_dir() is not None:
+        soma_obj.animation_data_clear()
+        bpy.context.scene.frame_set(1)
+        settings.pose_prompt = "Standing tall victory celebration with both arms raised straight overhead"
+        settings.pose_enable_thinking = False
+        res = bpy.ops.mw.generate_pose_text(refine_current=False)
+        assert res == {"FINISHED"}, "Built-in LFM3 Text-to-Pose failed!"
+        print("[PASS] Built-In LFM3-VL-2B Text-to-Pose:", settings.last_status_message)
+
+        # Save a temporary PNG using Blender's native image API and test Image-to-Pose!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "ref_pose.png"
+            bimg = bpy.data.images.new("TempRef", width=160, height=160, alpha=False)
+            # Fill simple gradient + silhouette
+            pix = np.ones((160, 160, 4), dtype=np.float32) * 0.9
+            pix[30:130, 72:88, :3] = 0.15
+            bimg.pixels.foreach_set(pix.ravel())
+            bimg.filepath_raw = str(img_path)
+            bimg.file_format = "PNG"
+            bimg.save()
+            bpy.data.images.remove(bimg)
+
+            bpy.context.scene.frame_set(35)
+            settings.pose_reference_image = str(img_path)
+            settings.pose_prompt = "Crouching 1 meter forward"
+            res = bpy.ops.mw.generate_pose_image()
+            assert res == {"FINISHED"}, "Built-in LFM3 Image-to-Pose failed!"
+            print("[PASS] Built-In LFM3-VL-2B Image-to-Pose:", settings.last_status_message)
+
+        # In-between between the two LFM3-generated keyposes using MotionBricks!
+        res = bpy.ops.mw.generate_inbetweens()
+        assert res == {"FINISHED"}
+        print("[PASS] End-to-End LFM3-VL-2B -> MotionBricks pipeline:", settings.last_status_message)
+
+        # Verify Unload VLM releases RAM cleanly
+        res = bpy.ops.mw.unload_vlm()
+        assert res == {"FINISHED"}
+
+    # 12. Test Bone Mapping JSON Export / Import
     with tempfile.TemporaryDirectory() as tmpdir:
         jpath = Path(tmpdir) / "custom_map.json"
         save_mapping_json(jpath, "MIXAMO", mp_m)

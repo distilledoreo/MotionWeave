@@ -16,6 +16,13 @@ from .anatomical_pose import (
     soma_pose_to_anatomical,
 )
 from .llm_client import build_user_prompt, request_pose_from_llm
+from .local_vlm import GLOBAL_VLM_SESSION, load_image_rgb_float
+from .model_manager import (
+    is_onnxruntime_available,
+    is_tokenizers_available,
+    resolve_lfm3_vlm_dir,
+    start_lfm3_vlm_download_async,
+)
 from .preferences import get_addon_prefs
 from .properties import get_active_mapping_dict
 from .retargeter import apply_soma_clip_to_armature, calibrate_rig, extract_soma_pose_at_frame
@@ -168,15 +175,45 @@ class MW_OT_ApplyPoseFromClipboard(Operator):
         return {"FINISHED"}
 
 
+class MW_OT_DownloadLfm3Vlm(Operator):
+    bl_idname = "mw.download_lfm3_vlm"
+    bl_label = "Download Built-In LFM3-VL-2B"
+    bl_description = "Download LiquidAI/LFM3-VL-2B-ONNX (~1.69 GB) for offline Text-to-Pose & Image-to-Pose"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from .keyframe_ops import _schedule_ui_refresh_timer
+
+        prefs = get_addon_prefs(context)
+        cache_dir = prefs.custom_cache_dir if prefs else ""
+        started = start_lfm3_vlm_download_async(cache_dir)
+        if not started:
+            self.report({"WARNING"}, "Another background setup task is already running.")
+            return {"CANCELLED"}
+        _schedule_ui_refresh_timer()
+        self.report({"INFO"}, "Downloading LiquidAI/LFM3-VL-2B-ONNX (~1.69 GB) in background...")
+        return {"FINISHED"}
+
+
+class MW_OT_UnloadVlm(Operator):
+    bl_idname = "mw.unload_vlm"
+    bl_label = "Unload VLM from Memory"
+    bl_description = "Release the built-in LFM3-VL-2B ONNX sessions and KV cache from RAM"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        GLOBAL_VLM_SESSION.unload()
+        self.report({"INFO"}, "Unloaded built-in LFM3-VL-2B model from RAM.")
+        return {"FINISHED"}
+
+
 class MW_OT_GeneratePoseFromText(Operator):
     bl_idname = "mw.generate_pose_text"
-    bl_label = "Pose from Text (LLM)"
-    bl_description = "Call your configured LLM (Ollama, Gemini, OpenAI, Claude, OpenRouter) to pose the character at the current frame"
+    bl_label = "Pose from Text"
+    bl_description = "Use built-in LFM3-VL-2B ONNX (or configured API/Ollama) to pose the character at the current frame"
     bl_options = {"REGISTER", "UNDO"}
 
     refine_current: bpy.props.BoolProperty(
         name="Refine Current Pose",
-        description="Send the current rig pose JSON to the LLM so it modifies it according to your prompt",
+        description="Send the current rig pose JSON so the model modifies it according to your prompt",
         default=False,
     )
 
@@ -192,11 +229,11 @@ class MW_OT_GeneratePoseFromText(Operator):
             self.report({"ERROR"}, "Type a pose description first.")
             return {"CANCELLED"}
 
-        provider = prefs.llm_provider if prefs else "OPENAI_COMPAT"
-        base_url = prefs.llm_base_url if prefs else ""
-        model = prefs.llm_model if prefs else ""
-        api_key = prefs.llm_api_key if prefs else ""
-        temp = prefs.llm_temperature if prefs else 0.2
+        provider = prefs.llm_provider if prefs else "BUILTIN_LFM3"
+        cache_dir = prefs.custom_cache_dir if prefs else ""
+        exec_provider = prefs.execution_provider if prefs else "CPU"
+        num_threads = prefs.num_threads if prefs else 0
+        temp = prefs.llm_temperature if prefs else 0.1
 
         current_pose_dict = None
         if self.refine_current:
@@ -211,15 +248,40 @@ class MW_OT_GeneratePoseFromText(Operator):
             current_pose_dict = soma_pose_to_anatomical(cur_soma)
 
         try:
-            pose_dict, _ = request_pose_from_llm(
-                prompt_text=settings.pose_prompt,
-                provider=provider,
-                base_url=base_url,
-                model=model,
-                api_key=api_key,
-                current_pose=current_pose_dict,
-                temperature=temp,
-            )
+            if provider == "BUILTIN_LFM3":
+                ort_ok, ort_err = is_onnxruntime_available(cache_dir)
+                if not ort_ok:
+                    raise RuntimeError(f"ONNX Runtime not installed ({ort_err}).")
+                tok_ok, tok_err = is_tokenizers_available(cache_dir)
+                if not tok_ok:
+                    raise RuntimeError(f"tokenizers wheel missing ({tok_err}). Click 'Download LFM3-VL-2B'.")
+                vlm_dir = resolve_lfm3_vlm_dir(cache_dir)
+                if vlm_dir is None:
+                    raise RuntimeError("Built-in LFM3-VL-2B not downloaded yet. Click 'Download LFM3-VL-2B'.")
+                pose_dict, _, stats = GLOBAL_VLM_SESSION.generate_pose(
+                    model_dir=vlm_dir,
+                    prompt_text=settings.pose_prompt,
+                    image_rgb=None,
+                    current_pose=current_pose_dict,
+                    enable_thinking=settings.pose_enable_thinking,
+                    temperature=0.0 if temp <= 0.15 else temp,
+                    provider_mode=exec_provider,
+                    num_threads=num_threads,
+                    custom_cache_dir=cache_dir,
+                )
+                extra = f" ({stats['total_ms'] / 1000.0:.1f}s, {stats['tok_per_sec']:.1f} tok/s)"
+            else:
+                pose_dict, _ = request_pose_from_llm(
+                    prompt_text=settings.pose_prompt,
+                    provider=provider,
+                    base_url=prefs.llm_base_url if prefs else "",
+                    model=prefs.llm_model if prefs else "",
+                    api_key=prefs.llm_api_key if prefs else "",
+                    current_pose=current_pose_dict,
+                    temperature=temp,
+                )
+                extra = ""
+
             _apply_anatomical_dict_to_current_frame(
                 context,
                 arm_obj,
@@ -232,7 +294,74 @@ class MW_OT_GeneratePoseFromText(Operator):
             return {"CANCELLED"}
 
         mode_label = "Refined" if self.refine_current else "Generated"
-        msg = f"{mode_label} pose at frame {context.scene.frame_current} via {provider}."
+        msg = f"{mode_label} pose at frame {context.scene.frame_current} via {provider}{extra}."
+        settings.last_status_message = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class MW_OT_GeneratePoseFromImage(Operator):
+    bl_idname = "mw.generate_pose_image"
+    bl_label = "Pose from Image (LFM3 Vision)"
+    bl_description = "Analyze a reference photo/sketch locally using built-in LFM3-VL-2B Vision and pose the character"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Select an Armature object first.")
+            return {"CANCELLED"}
+
+        settings = context.scene.motion_weave
+        prefs = get_addon_prefs(context)
+        cache_dir = prefs.custom_cache_dir if prefs else ""
+        exec_provider = prefs.execution_provider if prefs else "CPU"
+        num_threads = prefs.num_threads if prefs else 0
+        temp = prefs.llm_temperature if prefs else 0.1
+
+        img_path = bpy.path.abspath(settings.pose_reference_image).strip()
+        if not img_path:
+            self.report({"ERROR"}, "Select a Reference Image file first.")
+            return {"CANCELLED"}
+
+        try:
+            ort_ok, ort_err = is_onnxruntime_available(cache_dir)
+            if not ort_ok:
+                raise RuntimeError(f"ONNX Runtime not installed ({ort_err}).")
+            tok_ok, tok_err = is_tokenizers_available(cache_dir)
+            if not tok_ok:
+                raise RuntimeError(f"tokenizers wheel missing ({tok_err}). Click 'Download LFM3-VL-2B'.")
+            vlm_dir = resolve_lfm3_vlm_dir(cache_dir)
+            if vlm_dir is None:
+                raise RuntimeError("Built-in LFM3-VL-2B not downloaded yet. Click 'Download LFM3-VL-2B'.")
+
+            img_rgb = load_image_rgb_float(img_path, max_pixels=320 * 320)
+            pose_dict, _, stats = GLOBAL_VLM_SESSION.generate_pose(
+                model_dir=vlm_dir,
+                prompt_text=settings.pose_prompt,
+                image_rgb=img_rgb,
+                current_pose=None,
+                enable_thinking=settings.pose_enable_thinking,
+                temperature=0.0 if temp <= 0.15 else temp,
+                provider_mode=exec_provider,
+                num_threads=num_threads,
+                custom_cache_dir=cache_dir,
+            )
+            _apply_anatomical_dict_to_current_frame(
+                context,
+                arm_obj,
+                pose_dict,
+                relative_to_current_root=settings.pose_keep_root_anchor,
+                clamp_limits=settings.pose_clamp_limits,
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, f"Image-to-Pose failed: {exc}")
+            return {"CANCELLED"}
+
+        msg = (
+            f"Posed from image at frame {context.scene.frame_current} "
+            f"(vision {stats['vision_ms']:.0f}ms, total {stats['total_ms'] / 1000.0:.1f}s)."
+        )
         settings.last_status_message = msg
         self.report({"INFO"}, msg)
         return {"FINISHED"}
@@ -307,10 +436,13 @@ class MW_OT_MirrorCurrentPose(Operator):
 
 
 CLASSES = (
+    MW_OT_DownloadLfm3Vlm,
+    MW_OT_UnloadVlm,
     MW_OT_CopySystemPrompt,
     MW_OT_CopyCurrentPosePrompt,
     MW_OT_ApplyPoseFromClipboard,
     MW_OT_GeneratePoseFromText,
+    MW_OT_GeneratePoseFromImage,
     MW_OT_ApplyOfflinePreset,
     MW_OT_MirrorCurrentPose,
 )
