@@ -784,6 +784,29 @@ class MW_OT_CopyRigDiagnostic(Operator):
         return {"FINISHED"}
 
 
+def _apply_retarget_xy_anchor(
+    root_arr,
+    dst_calib,
+    keep_target_xy: bool,
+):
+    """If `keep_target_xy`, shift root XZ so frame 0 starts at the target rig's own world XY."""
+    if not keep_target_xy or root_arr.shape[0] == 0:
+        return root_arr
+    import numpy as np
+    from .soma_math import R_BLENDER_TO_SOMA
+
+    hips_name = dst_calib.mapping.get("Hips", "")
+    if not hips_name or hips_name not in dst_calib.arm_obj.data.bones:
+        return root_arr
+    rest_world = dst_calib.arm_world_mat @ dst_calib.arm_obj.data.bones[hips_name].matrix_local
+    p_b = np.array([rest_world.translation.x, rest_world.translation.y, 0.0], dtype=np.float32) * dst_calib.scale_rig_to_soma
+    target_xz_soma = R_BLENDER_TO_SOMA @ p_b
+    out = root_arr.copy()
+    out[:, 0] += float(target_xz_soma[0] - out[0, 0])
+    out[:, 2] += float(target_xz_soma[2] - out[0, 2])
+    return out
+
+
 class MW_OT_RetargetAnimation(Operator):
     bl_idname = "mw.retarget_animation"
     bl_label = "Retarget Animation"
@@ -865,6 +888,7 @@ class MW_OT_RetargetAnimation(Operator):
         saved_mods = suspend_rig_deformers(dst)
         try:
             root_arr, rot_arr = extract_soma_clip_for_frames(context, job["src_calib"], frames)
+            root_arr = _apply_retarget_xy_anchor(root_arr, job["dst_calib"], settings.retarget_keep_target_xy)
             ensure_fk_mode(dst, {b for b in job["dst_map"].values() if b}, keyframe_at_frame=frames[0])
             written = apply_soma_clip_to_armature(
                 arm_obj=dst,
@@ -989,6 +1013,9 @@ class MW_OT_RetargetAnimation(Operator):
         try:
             if not self._extracted:
                 self._root_arr, self._rot_arr = extract_soma_clip_for_frames(context, job["src_calib"], frames)
+                self._root_arr = _apply_retarget_xy_anchor(
+                    self._root_arr, job["dst_calib"], context.scene.motion_weave.retarget_keep_target_xy
+                )
                 ensure_fk_mode(job["dst"], {b for b in job["dst_map"].values() if b}, keyframe_at_frame=frames[0])
                 self._extracted = True
                 RETARGET_PROGRESS["label"] = f"Retargeting 0 / {total} (0%)..."

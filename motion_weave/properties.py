@@ -280,6 +280,12 @@ class MW_SceneSettings(PropertyGroup):
         default=True,
     )
 
+    retarget_keep_target_xy: BoolProperty(
+        name="Keep Target Start XY",
+        description="Animate the target character in place where it currently stands instead of teleporting onto the Source Rig",
+        default=True,
+    )
+
     retarget_frame_start: IntProperty(name="Start", default=1, min=0)
     retarget_frame_end: IntProperty(name="End", default=100, min=1)
 

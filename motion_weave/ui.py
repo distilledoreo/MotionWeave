@@ -291,6 +291,7 @@ class MW_PT_RigRetargetPanel(Panel):
             row = rbox.row(align=True)
             row.prop(settings, "retarget_frame_start")
             row.prop(settings, "retarget_frame_end")
+        rbox.prop(settings, "retarget_keep_target_xy")
 
         if RETARGET_PROGRESS["running"]:
             prow = rbox.row(align=True)

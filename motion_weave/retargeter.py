@@ -174,7 +174,17 @@ def calibrate_rig(
             r_eff_tpose = r_rest
         bone_to_soma_basis[jname] = r_eff_tpose.T @ SOMA_TPOSE_GLOBAL_ROTATIONS[j]
 
-    # Sort mapped bones top-down by Blender armature hierarchy depth
+    # Sort mapped joints top-down in SOMA anatomical hierarchy depth first (critical for studio rigs
+    # with space-switching parent bones like ArmUp_fk_space.L / LegUp_fk_space.L / Head_space that
+    # live at shallow edit-bone depth under RIG_main_ctr instead of under Spine/Pelvis!).
+    def _soma_depth(j_idx: int) -> int:
+        d = 0
+        curr = j_idx
+        while curr > 0:
+            curr = SOMA_PARENT_INDICES[curr]
+            d += 1
+        return d
+
     def _bone_depth(bname: str) -> int:
         depth = 0
         b = bones[bname]
@@ -188,7 +198,7 @@ def calibrate_rig(
         bname = mapping.get(jname, "")
         if bname and bname in bones:
             ordered.append((j, jname, bname))
-    ordered.sort(key=lambda item: (_bone_depth(item[2]), item[0]))
+    ordered.sort(key=lambda item: (_soma_depth(item[0]), _bone_depth(item[2]), item[0]))
 
     return RigCalibration(
         arm_obj=arm_obj,
@@ -553,54 +563,61 @@ def ensure_fk_mode(
 ) -> int:
     """Switch limb IK/FK controllers to FK mode across Rigify, Studio FK (RIG_*), and Auto-Rig Pro.
 
-    Auto-detects whether 0.0 or 1.0 activates FK by inspecting BOTH drivers referencing each
-    switch property AND COPY_ROTATION / COPY_TRANSFORMS / ARMATURE constraints targeting FK bones.
+    Auto-detects whether 0.0 or 1.0 activates FK by measuring BOTH FK constraint influences (+)
+    and IK constraint influences (-). This accurately handles rigs where FK constraints have
+    constant influence=1.0 and an overlapping IK constraint is driven by `1.0 - ik_fk` (as well
+    as inverted rigs where FK is driven by `1.0 - ik_fk`).
     """
+    import re
+
     fk_targets = {b for b in (mapped_bones or set()) if "fk" in b.lower()}
 
-    # 1. Direct constraint lookup targeting mapped FK bones
-    fk_driven_constraints: list[tuple[str, bpy.types.Constraint]] = []
+    def _classify_constraint(con: bpy.types.Constraint) -> int:
+        """Return +1 if constraint drives FK, -1 if it drives IK, 0 otherwise."""
+        if con.type == "IK":
+            return -1
+        sub = getattr(con, "subtarget", "")
+        sub_low = sub.lower()
+        cname_low = con.name.lower()
+        if (fk_targets and sub in fk_targets) or "fk" in sub_low or "fk" in cname_low:
+            return +1
+        if "ik" in sub_low or "ik" in cname_low:
+            return -1
+        return 0
+
+    # 1. Direct constraint lookup on all bones (both FK and IK constraints, keyed by side/limb)
+    all_limb_cons: list[tuple[str, int, bpy.types.Constraint]] = []
     for pb in arm_obj.pose.bones:
         for con in pb.constraints:
-            sub = getattr(con, "subtarget", "")
-            if con.type in ("COPY_ROTATION", "COPY_TRANSFORMS") and (
-                (fk_targets and sub in fk_targets) or ("fk" in sub.lower())
-            ):
-                fk_driven_constraints.append((sub, con))
+            sign = _classify_constraint(con)
+            if sign != 0:
+                label = (getattr(con, "subtarget", "") or pb.name).lower()
+                all_limb_cons.append((label, sign, con))
 
-    # 2. Driver lookup: map (bone_name, prop_key_lower) -> list of driven FK constraints
-    driver_fk_cons: dict[tuple[str, str], list[bpy.types.Constraint]] = {}
+    # 2. Driver lookup: map (switch_bone_name, prop_key_lower) -> list of (sign, constraint)
+    driver_limb_cons: dict[tuple[str, str], list[tuple[int, bpy.types.Constraint]]] = {}
     ad = getattr(arm_obj, "animation_data", None)
+    pat_con = re.compile(r'pose\.bones\[["\'](.+?)["\']\]\.constraints\[["\'](.+?)["\']\]\.influence$')
+    pat_sw = re.compile(r'pose\.bones\[["\'](.+?)["\']\]\[["\'](.+?)["\']\]')
     if ad is not None and getattr(ad, "drivers", None):
         for fdrv in ad.drivers:
             dp = getattr(fdrv, "data_path", "")
-            if ".constraints[" not in dp or not dp.endswith(".influence"):
+            m_con = pat_con.search(dp)
+            if not m_con:
                 continue
-            try:
-                bname_d = dp.split('pose.bones["', 1)[1].split('"]', 1)[0]
-                cname_d = dp.split('.constraints["', 1)[1].split('"]', 1)[0]
-                pb_d = arm_obj.pose.bones.get(bname_d)
-                con_d = pb_d.constraints.get(cname_d) if pb_d else None
-            except Exception:
-                con_d = None
+            pb_d = arm_obj.pose.bones.get(m_con.group(1))
+            con_d = pb_d.constraints.get(m_con.group(2)) if pb_d else None
             if con_d is None:
                 continue
-            sub_d = getattr(con_d, "subtarget", "")
-            if not sub_d:
-                continue
-            is_fk_con = (sub_d in fk_targets) or ("fk" in sub_d.lower()) or ("fk" in con_d.name.lower())
-            if not is_fk_con:
+            sign = _classify_constraint(con_d)
+            if sign == 0:
                 continue
             for var in fdrv.driver.variables:
                 for tgt in var.targets:
                     tdp = getattr(tgt, "data_path", "")
-                    if 'pose.bones["' in tdp and '"]["' in tdp:
-                        try:
-                            sw_b = tdp.split('pose.bones["', 1)[1].split('"]', 1)[0]
-                            sw_p = tdp.split('"]["', 1)[1].split('"]', 1)[0].lower()
-                            driver_fk_cons.setdefault((sw_b, sw_p), []).append(con_d)
-                        except Exception:
-                            pass
+                    m_sw = pat_sw.search(tdp)
+                    if m_sw:
+                        driver_limb_cons.setdefault((m_sw.group(1), m_sw.group(2).lower()), []).append((sign, con_d))
 
     switch_prop_names = ("ik_fk", "ik_fk_switch", "fk_ik", "fk_ik_switch")
     changed = 0
@@ -615,36 +632,39 @@ def ensure_fk_mode(
                 if isinstance(pb[key], bool) or not isinstance(pb[key], (int, float)):
                     continue
 
-                matched_cons = list(driver_fk_cons.get((pb.name, low), ()))
+                matched_cons = list(driver_limb_cons.get((pb.name, low), ()))
                 if not matched_cons:
                     pb_low = pb.name.lower()
                     side_hint = ".l" if pb_low.endswith(".l") or "_l" in pb_low else (".r" if pb_low.endswith(".r") or "_r" in pb_low else "")
                     limb_hint = "arm" if "arm" in pb_low else ("leg" if ("leg" in pb_low or "thigh" in pb_low) else "")
-                    for sub, con in fk_driven_constraints:
-                        sub_low = sub.lower()
-                        if side_hint and side_hint not in sub_low:
+                    for label, sign, con in all_limb_cons:
+                        if side_hint and side_hint not in label:
                             continue
-                        if limb_hint == "arm" and not any(k in sub_low for k in ("arm", "hand", "wrist")):
+                        if limb_hint == "arm" and not any(k in label for k in ("arm", "hand", "wrist")):
                             continue
-                        if limb_hint == "leg" and not any(k in sub_low for k in ("leg", "thigh", "shin", "foot")):
+                        if limb_hint == "leg" and not any(k in label for k in ("leg", "thigh", "shin", "foot")):
                             continue
-                        matched_cons.append(con)
+                        matched_cons.append((sign, con))
 
                 is_int_prop = isinstance(pb[key], int) and not isinstance(pb[key], bool)
+                default_fk_val = 0.0 if low.startswith("fk_ik") else 1.0
+
                 if matched_cons:
-                    best_val = 1.0 if not low.startswith("fk_ik") else 0.0
-                    best_inf = -1.0
+                    scores: dict[float, float] = {}
                     for cand in (0.0, 1.0):
                         pb[key] = int(cand) if is_int_prop else float(cand)
                         bpy.context.view_layer.update()
-                        inf = sum(float(c.influence) for c in matched_cons)
-                        if inf > best_inf:
-                            best_inf = inf
-                            best_val = cand
+                        scores[cand] = sum(sign * float(c.influence) for sign, c in matched_cons)
+                    # Only override standard convention if one candidate clearly maximizes (FK - IK) influence!
+                    if scores[1.0] > scores[0.0] + 1e-3:
+                        best_val = 1.0
+                    elif scores[0.0] > scores[1.0] + 1e-3:
+                        best_val = 0.0
+                    else:
+                        best_val = default_fk_val
                     final_val: int | float = int(best_val) if is_int_prop else float(best_val)
                 else:
-                    val = 0.0 if low.startswith("fk_ik") else 1.0
-                    final_val = int(val) if is_int_prop else float(val)
+                    final_val = int(default_fk_val) if is_int_prop else float(default_fk_val)
 
                 pb[key] = final_val
                 changed_paths.append((pb, key, final_val))
@@ -808,11 +828,20 @@ def apply_soma_clip_to_armature(
                         continue
 
                     frame_records: list[tuple[str, Quaternion, Vector | None]] = []
-                    # Solve grouped by hierarchy depth so we flush view_layer.update() at most once per depth level
+                    # Solve grouped by SOMA anatomical depth so space-switching helper bones
+                    # (e.g. LegUp_fk_space.L, ArmUp_fk_space.L, Head_space) update AFTER their anatomical parent!
+                    def _soma_d(j_idx: int) -> int:
+                        d = 0
+                        curr = j_idx
+                        while curr > 0:
+                            curr = SOMA_PARENT_INDICES[curr]
+                            d += 1
+                        return d
+
                     depth_groups: list[list[tuple[int, str, str]]] = []
                     last_depth = -1
                     for item in calib.ordered_mapped_joints:
-                        d = _depth(bones[item[2]])
+                        d = _soma_d(item[0])
                         if d != last_depth:
                             depth_groups.append([item])
                             last_depth = d
