@@ -653,6 +653,7 @@ def ensure_fk_mode(
                     scores: dict[float, float] = {}
                     for cand in (0.0, 1.0):
                         pb[key] = int(cand) if is_int_prop else float(cand)
+                        arm_obj.update_tag()
                         bpy.context.view_layer.update()
                         scores[cand] = sum(sign * float(c.influence) for sign, c in matched_cons)
                     # Only override standard convention if one candidate clearly maximizes (FK - IK) influence!
@@ -671,6 +672,7 @@ def ensure_fk_mode(
                 changed += 1
 
         if changed:
+            arm_obj.update_tag()
             bpy.context.view_layer.update()
 
     # Prevent existing F-curves on ik_fk properties from snapping limbs back to IK on playback
