@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import bpy
@@ -478,70 +479,196 @@ def _np_mat3_to_blender(m: np.ndarray) -> Matrix:
     )
 
 
-def ensure_fk_mode(arm_obj: bpy.types.Object, mapped_bones: set[str] | None = None) -> int:
+_HEAVY_MODIFIER_TYPES = frozenset(
+    {
+        "ARMATURE",
+        "SUBSURF",
+        "MULTIRES",
+        "CLOTH",
+        "SOFT_BODY",
+        "PARTICLE_SYSTEM",
+        "NODES",
+        "CORRECTIVE_SMOOTH",
+        "SHRINKWRAP",
+        "SURFACE_DEFORM",
+        "MESH_DEFORM",
+        "SOLIDIFY",
+        "DISPLACE",
+        "SMOOTH",
+        "LAPLACIANSMOOTH",
+    }
+)
+
+
+def suspend_rig_deformers(arm_obj: bpy.types.Object) -> list[tuple[bpy.types.Modifier, bool]]:
+    """Temporarily disable viewport evaluation on heavy mesh/hair/cloth modifiers driven by `arm_obj`.
+
+    Returns a restore list to pass to `restore_rig_deformers()`. Dramatically accelerates
+    `view_layer.update()` on production character rigs (467+ bones, hair, subsurf, clothing).
+    """
+    saved: list[tuple[bpy.types.Modifier, bool]] = []
+    if arm_obj is None:
+        return saved
+    for obj in bpy.data.objects:
+        if obj == arm_obj or obj.type not in ("MESH", "CURVE", "CURVES", "SURFACE", "LATTICE", "GPENCIL", "GREASEPENCIL"):
+            continue
+        is_bound = (obj.parent == arm_obj)
+        if not is_bound:
+            for mod in obj.modifiers:
+                if mod.type == "ARMATURE" and getattr(mod, "object", None) == arm_obj:
+                    is_bound = True
+                    break
+        if not is_bound:
+            continue
+        for mod in obj.modifiers:
+            if mod.type in _HEAVY_MODIFIER_TYPES and mod.show_viewport:
+                saved.append((mod, True))
+                mod.show_viewport = False
+    return saved
+
+
+def restore_rig_deformers(saved: list[tuple[bpy.types.Modifier, bool]]) -> None:
+    """Restore modifier viewport flags saved by `suspend_rig_deformers()`."""
+    for mod, orig in saved:
+        try:
+            mod.show_viewport = orig
+        except Exception:
+            pass
+
+
+@contextmanager
+def suspended_rig_deformers(arm_obj: bpy.types.Object):
+    """Context manager that pauses heavy viewport deformers on `arm_obj` and always restores them."""
+    saved = suspend_rig_deformers(arm_obj)
+    try:
+        yield saved
+    finally:
+        restore_rig_deformers(saved)
+
+
+def ensure_fk_mode(
+    arm_obj: bpy.types.Object,
+    mapped_bones: set[str] | None = None,
+    keyframe_at_frame: int | None = None,
+) -> int:
     """Switch limb IK/FK controllers to FK mode across Rigify, Studio FK (RIG_*), and Auto-Rig Pro.
 
-    Auto-detects whether 0.0 or 1.0 activates FK by probing COPY_ROTATION / COPY_TRANSFORMS
-    constraints targeting any mapped FK bone; falls back to standard conventions otherwise.
+    Auto-detects whether 0.0 or 1.0 activates FK by inspecting BOTH drivers referencing each
+    switch property AND COPY_ROTATION / COPY_TRANSFORMS / ARMATURE constraints targeting FK bones.
     """
     fk_targets = {b for b in (mapped_bones or set()) if "fk" in b.lower()}
-    # Build lookup of constraints that read from mapped FK bones (e.g. ArmUp.L -> ArmUp_fk.L)
+
+    # 1. Direct constraint lookup targeting mapped FK bones
     fk_driven_constraints: list[tuple[str, bpy.types.Constraint]] = []
-    if fk_targets:
-        for pb in arm_obj.pose.bones:
-            for con in pb.constraints:
-                if con.type in ("COPY_ROTATION", "COPY_TRANSFORMS") and getattr(con, "subtarget", "") in fk_targets:
-                    fk_driven_constraints.append((con.subtarget, con))
-
-    switch_prop_names = ("ik_fk", "ik_fk_switch", "fk_ik")
-    changed = 0
-
     for pb in arm_obj.pose.bones:
-        for key in list(pb.keys()):
-            low = key.lower()
-            if low not in switch_prop_names:
+        for con in pb.constraints:
+            sub = getattr(con, "subtarget", "")
+            if con.type in ("COPY_ROTATION", "COPY_TRANSFORMS") and (
+                (fk_targets and sub in fk_targets) or ("fk" in sub.lower())
+            ):
+                fk_driven_constraints.append((sub, con))
+
+    # 2. Driver lookup: map (bone_name, prop_key_lower) -> list of driven FK constraints
+    driver_fk_cons: dict[tuple[str, str], list[bpy.types.Constraint]] = {}
+    ad = getattr(arm_obj, "animation_data", None)
+    if ad is not None and getattr(ad, "drivers", None):
+        for fdrv in ad.drivers:
+            dp = getattr(fdrv, "data_path", "")
+            if ".constraints[" not in dp or not dp.endswith(".influence"):
                 continue
-            if not isinstance(pb[key], (int, float)):
+            try:
+                bname_d = dp.split('pose.bones["', 1)[1].split('"]', 1)[0]
+                cname_d = dp.split('.constraints["', 1)[1].split('"]', 1)[0]
+                pb_d = arm_obj.pose.bones.get(bname_d)
+                con_d = pb_d.constraints.get(cname_d) if pb_d else None
+            except Exception:
+                con_d = None
+            if con_d is None:
                 continue
+            sub_d = getattr(con_d, "subtarget", "")
+            if not sub_d:
+                continue
+            is_fk_con = (sub_d in fk_targets) or ("fk" in sub_d.lower()) or ("fk" in con_d.name.lower())
+            if not is_fk_con:
+                continue
+            for var in fdrv.driver.variables:
+                for tgt in var.targets:
+                    tdp = getattr(tgt, "data_path", "")
+                    if 'pose.bones["' in tdp and '"]["' in tdp:
+                        try:
+                            sw_b = tdp.split('pose.bones["', 1)[1].split('"]', 1)[0]
+                            sw_p = tdp.split('"]["', 1)[1].split('"]', 1)[0].lower()
+                            driver_fk_cons.setdefault((sw_b, sw_p), []).append(con_d)
+                        except Exception:
+                            pass
 
-            # Try to find a constraint on the matching side/limb driven by this switch bone
-            pb_low = pb.name.lower()
-            side_hint = ".l" if pb_low.endswith(".l") or "_l" in pb_low else (".r" if pb_low.endswith(".r") or "_r" in pb_low else "")
-            limb_hint = "arm" if "arm" in pb_low else ("leg" if ("leg" in pb_low or "thigh" in pb_low) else "")
+    switch_prop_names = ("ik_fk", "ik_fk_switch", "fk_ik", "fk_ik_switch")
+    changed = 0
+    changed_paths: list[tuple[bpy.types.PoseBone, str, int | float]] = []
 
-            matched_cons = []
-            for sub, con in fk_driven_constraints:
-                sub_low = sub.lower()
-                if side_hint and side_hint not in sub_low:
+    with suspended_rig_deformers(arm_obj):
+        for pb in arm_obj.pose.bones:
+            for key in list(pb.keys()):
+                low = key.lower()
+                if low not in switch_prop_names:
                     continue
-                if limb_hint == "arm" and not any(k in sub_low for k in ("arm", "hand", "wrist")):
+                if isinstance(pb[key], bool) or not isinstance(pb[key], (int, float)):
                     continue
-                if limb_hint == "leg" and not any(k in sub_low for k in ("leg", "thigh", "shin", "foot")):
-                    continue
-                matched_cons.append(con)
 
-            if matched_cons:
-                # Probe 0.0 vs 1.0 and pick whichever maximizes FK constraint influence!
+                matched_cons = list(driver_fk_cons.get((pb.name, low), ()))
+                if not matched_cons:
+                    pb_low = pb.name.lower()
+                    side_hint = ".l" if pb_low.endswith(".l") or "_l" in pb_low else (".r" if pb_low.endswith(".r") or "_r" in pb_low else "")
+                    limb_hint = "arm" if "arm" in pb_low else ("leg" if ("leg" in pb_low or "thigh" in pb_low) else "")
+                    for sub, con in fk_driven_constraints:
+                        sub_low = sub.lower()
+                        if side_hint and side_hint not in sub_low:
+                            continue
+                        if limb_hint == "arm" and not any(k in sub_low for k in ("arm", "hand", "wrist")):
+                            continue
+                        if limb_hint == "leg" and not any(k in sub_low for k in ("leg", "thigh", "shin", "foot")):
+                            continue
+                        matched_cons.append(con)
+
                 is_int_prop = isinstance(pb[key], int) and not isinstance(pb[key], bool)
-                best_val = 1.0 if low != "fk_ik" else 0.0
-                best_inf = -1.0
-                for cand in (0.0, 1.0):
-                    pb[key] = int(cand) if is_int_prop else float(cand)
-                    bpy.context.view_layer.update()
-                    inf = sum(float(c.influence) for c in matched_cons)
-                    if inf > best_inf:
-                        best_inf = inf
-                        best_val = cand
-                pb[key] = int(best_val) if is_int_prop else float(best_val)
-            else:
-                # Standard fallback: Rigify IK_FK=1.0 -> FK, Auto-Rig Pro ik_fk_switch=1.0 -> FK, fk_ik=0.0 -> FK
-                is_int_prop = isinstance(pb[key], int) and not isinstance(pb[key], bool)
-                val = 0.0 if low == "fk_ik" else 1.0
-                pb[key] = int(val) if is_int_prop else float(val)
-            changed += 1
+                if matched_cons:
+                    best_val = 1.0 if not low.startswith("fk_ik") else 0.0
+                    best_inf = -1.0
+                    for cand in (0.0, 1.0):
+                        pb[key] = int(cand) if is_int_prop else float(cand)
+                        bpy.context.view_layer.update()
+                        inf = sum(float(c.influence) for c in matched_cons)
+                        if inf > best_inf:
+                            best_inf = inf
+                            best_val = cand
+                    final_val: int | float = int(best_val) if is_int_prop else float(best_val)
+                else:
+                    val = 0.0 if low.startswith("fk_ik") else 1.0
+                    final_val = int(val) if is_int_prop else float(val)
 
-    if changed:
-        bpy.context.view_layer.update()
+                pb[key] = final_val
+                changed_paths.append((pb, key, final_val))
+                changed += 1
+
+        if changed:
+            bpy.context.view_layer.update()
+
+    # Prevent existing F-curves on ik_fk properties from snapping limbs back to IK on playback
+    if changed_paths:
+        target_dps = {f'pose.bones["{pb.name}"]["{key}"]' for pb, key, _ in changed_paths}
+        for fc in get_action_fcurves(arm_obj):
+            if fc.data_path in target_dps:
+                for idx in range(len(fc.keyframe_points) - 1, -1, -1):
+                    fc.keyframe_points.remove(fc.keyframe_points[idx], fast=True)
+                fc.update()
+        if keyframe_at_frame is not None and arm_obj.animation_data and arm_obj.animation_data.action:
+            for pb, key, final_val in changed_paths:
+                try:
+                    pb[key] = final_val
+                    arm_obj.keyframe_insert(data_path=f'pose.bones["{pb.name}"]["{key}"]', frame=keyframe_at_frame)
+                except Exception:
+                    pass
+
     return changed
 
 
@@ -666,71 +793,70 @@ def apply_soma_clip_to_armature(
                 b = b.parent
 
     if use_constraint_solver:
-        # Detach existing action during constraint solving so view_layer.update() never
-        # snaps parent bones back to stale keyframes at scene.frame_current!
+        # Detach existing action AND suspend heavy mesh/hair/cloth modifiers during constraint solving
+        # so view_layer.update() never snaps bones back to stale frames or recalculates 200k vertices!
         saved_action = arm_obj.animation_data.action
         saved_slot = getattr(arm_obj.animation_data, "action_slot", None)
         solved_frames: list[tuple[int, list[tuple[str, Quaternion, Vector | None]]]] = []
-        try:
-            arm_obj.animation_data.action = None
-            for i, frame in enumerate(frames):
-                if skip_endpoints and (i == 0 or i == num_frames - 1):
-                    continue
-                if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
-                    continue
+        with suspended_rig_deformers(arm_obj):
+            try:
+                arm_obj.animation_data.action = None
+                for i, frame in enumerate(frames):
+                    if skip_endpoints and (i == 0 or i == num_frames - 1):
+                        continue
+                    if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
+                        continue
 
-                frame_records: list[tuple[str, Quaternion, Vector | None]] = []
-                # Solve grouped by hierarchy depth so we flush view_layer.update() at most once per depth level
-                # (instead of 22 times per frame), cutting depsgraph work by ~5x on constrained studio rigs.
-                depth_groups: list[list[tuple[int, str, str]]] = []
-                last_depth = -1
-                for item in calib.ordered_mapped_joints:
-                    d = _depth(bones[item[2]])
-                    if d != last_depth:
-                        depth_groups.append([item])
-                        last_depth = d
-                    else:
-                        depth_groups[-1].append(item)
-
-                for g_idx, group in enumerate(depth_groups):
-                    for soma_idx, soma_name, bname in group:
-                        pb = pose_bones[bname]
-                        basis_m = calib.bone_to_soma_basis[soma_name]
-
-                        r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
-                        r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
-                        r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
-
-                        target_pose_mat = r_arm_target.to_4x4()
-                        if soma_idx == 0:
-                            p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
-                            p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
-                            target_pose_mat.translation = calib.arm_world_inv @ p_world
+                    frame_records: list[tuple[str, Quaternion, Vector | None]] = []
+                    # Solve grouped by hierarchy depth so we flush view_layer.update() at most once per depth level
+                    depth_groups: list[list[tuple[int, str, str]]] = []
+                    last_depth = -1
+                    for item in calib.ordered_mapped_joints:
+                        d = _depth(bones[item[2]])
+                        if d != last_depth:
+                            depth_groups.append([item])
+                            last_depth = d
                         else:
-                            target_pose_mat.translation = pb.matrix.translation
+                            depth_groups[-1].append(item)
 
-                        local_mat = arm_obj.convert_space(
-                            pose_bone=pb,
-                            matrix=target_pose_mat,
-                            from_space="POSE",
-                            to_space="LOCAL",
-                        )
-                        q_basis = local_mat.to_quaternion().normalized()
-                        t_basis = local_mat.to_translation() if soma_idx == 0 else None
-                        _set_bone_transform_only(pb, q_basis, t_basis)
-                        frame_records.append((bname, prev_quats[bname].copy(), t_basis.copy() if t_basis is not None else None))
-                    # Only flush depsgraph between parent levels (skip leaf level)
-                    if g_idx < len(depth_groups) - 1:
-                        bpy.context.view_layer.update()
+                    for g_idx, group in enumerate(depth_groups):
+                        for soma_idx, soma_name, bname in group:
+                            pb = pose_bones[bname]
+                            basis_m = calib.bone_to_soma_basis[soma_name]
 
-                solved_frames.append((frame, frame_records))
-        finally:
-            arm_obj.animation_data.action = saved_action
-            if saved_slot is not None and hasattr(arm_obj.animation_data, "action_slot"):
-                try:
-                    arm_obj.animation_data.action_slot = saved_slot
-                except Exception:
-                    pass
+                            r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
+                            r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
+                            r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
+
+                            target_pose_mat = r_arm_target.to_4x4()
+                            if soma_idx == 0:
+                                p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
+                                p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
+                                target_pose_mat.translation = calib.arm_world_inv @ p_world
+                            else:
+                                target_pose_mat.translation = pb.matrix.translation
+
+                            local_mat = arm_obj.convert_space(
+                                pose_bone=pb,
+                                matrix=target_pose_mat,
+                                from_space="POSE",
+                                to_space="LOCAL",
+                            )
+                            q_basis = local_mat.to_quaternion().normalized()
+                            t_basis = local_mat.to_translation() if soma_idx == 0 else None
+                            _set_bone_transform_only(pb, q_basis, t_basis)
+                            frame_records.append((bname, prev_quats[bname].copy(), t_basis.copy() if t_basis is not None else None))
+                        if g_idx < len(depth_groups) - 1:
+                            bpy.context.view_layer.update()
+
+                    solved_frames.append((frame, frame_records))
+            finally:
+                arm_obj.animation_data.action = saved_action
+                if saved_slot is not None and hasattr(arm_obj.animation_data, "action_slot"):
+                    try:
+                        arm_obj.animation_data.action_slot = saved_slot
+                    except Exception:
+                        pass
 
         # Reset continuity trackers and bulk-insert all solved keyframes with zero depsgraph churn
         prev_quats.clear()

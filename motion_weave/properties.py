@@ -259,9 +259,24 @@ class MW_SceneSettings(PropertyGroup):
         poll=_poll_armature,
     )
 
+    retarget_range_mode: EnumProperty(
+        name="Frame Range",
+        description="Which frames to retarget from Source Rig to Target Rig",
+        items=[
+            (
+                "SOURCE_ACTION",
+                "Source Action Range",
+                "Automatically use only the animated keyframe range of the Source Rig (fastest)",
+            ),
+            ("SCENE", "Scene Frame Range", "Use Scene Start..End frame range"),
+            ("CUSTOM", "Custom Range", "Manually specify Start and End frames"),
+        ],
+        default="SOURCE_ACTION",
+    )
+
     retarget_use_scene_range: BoolProperty(
         name="Use Scene Frame Range",
-        description="Retarget frames from Scene Start to Scene End",
+        description="Legacy flag: uncheck to use Custom Start..End range",
         default=True,
     )
 

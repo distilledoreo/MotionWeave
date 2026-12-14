@@ -5,7 +5,7 @@ from __future__ import annotations
 import bpy
 from bpy.types import Panel, UIList
 
-from .keyframe_ops import get_user_keyframe_frames
+from .keyframe_ops import RETARGET_PROGRESS, get_user_keyframe_frames
 from .model_manager import (
     TASK_STATE,
     is_onnxruntime_available,
@@ -286,15 +286,24 @@ class MW_PT_RigRetargetPanel(Panel):
         rbox.label(text="One-Click Retarget (Mixamo / Rigify / Studio / VRM)", icon="CONSTRAINT_BONE")
         rbox.prop(settings, "retarget_source")
         rbox.prop(settings, "retarget_target")
-        rbox.prop(settings, "retarget_use_scene_range")
-        if not settings.retarget_use_scene_range:
+        rbox.prop(settings, "retarget_range_mode")
+        if settings.retarget_range_mode == "CUSTOM":
             row = rbox.row(align=True)
             row.prop(settings, "retarget_frame_start")
             row.prop(settings, "retarget_frame_end")
-        row = rbox.row(align=True)
-        row.scale_y = 1.25
-        row.operator("mw.retarget_animation", text="Retarget Animation", icon="ANIM_DATA")
-        rbox.operator("mw.switch_rigify_fk", text="Auto-Switch Limbs to FK", icon="BONE_DATA")
+
+        if RETARGET_PROGRESS["running"]:
+            prow = rbox.row(align=True)
+            prow.label(text=RETARGET_PROGRESS["label"] or "Retargeting...", icon="TIME")
+            prow.operator("mw.cancel_retarget", text="", icon="CANCEL")
+        else:
+            row = rbox.row(align=True)
+            row.scale_y = 1.25
+            row.operator("mw.retarget_animation", text="Retarget Animation", icon="ANIM_DATA")
+
+        trow = rbox.row(align=True)
+        trow.operator("mw.switch_rigify_fk", text="Switch Limbs to FK", icon="BONE_DATA")
+        trow.operator("mw.copy_rig_diagnostic", text="Copy Rig Debug", icon="COPYDOWN")
 
 
 class MW_PT_BoneMappingPanel(Panel):

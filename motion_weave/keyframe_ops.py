@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 import bpy
 from bpy.props import StringProperty
@@ -26,6 +27,8 @@ from .retargeter import (
     extract_soma_pose_at_frame,
     get_action_fcurves,
     get_generated_keyframe_type,
+    restore_rig_deformers,
+    suspend_rig_deformers,
 )
 from .rig_presets import detect_rig_preset, load_mapping_json, save_mapping_json
 from .soma_constants import MODEL_POSES_PER_TOKEN, SOMA_JOINT_NAMES
@@ -696,13 +699,98 @@ class MW_OT_PromoteFrameToUserKey(Operator):
         return {"FINISHED"}
 
 
+RETARGET_PROGRESS: dict = {
+    "running": False,
+    "done": 0,
+    "total": 0,
+    "label": "",
+    "cancel_requested": False,
+}
+
+
+def _resolve_retarget_frame_range(
+    scene: bpy.types.Scene,
+    settings,
+    src: bpy.types.Object,
+) -> tuple[int, int]:
+    """Determine (f_start, f_end) honoring retarget_range_mode and legacy retarget_use_scene_range."""
+    if not settings.retarget_use_scene_range or settings.retarget_range_mode == "CUSTOM":
+        return int(settings.retarget_frame_start), int(settings.retarget_frame_end)
+    if settings.retarget_range_mode == "SOURCE_ACTION":
+        fcs = get_action_fcurves(src)
+        xs: list[float] = []
+        for fc in fcs:
+            for kp in fc.keyframe_points:
+                xs.append(float(kp.co.x))
+        if xs:
+            return int(math.floor(min(xs))), int(math.ceil(max(xs)))
+    return int(scene.frame_start), int(scene.frame_end)
+
+
+class MW_OT_CancelRetarget(Operator):
+    bl_idname = "mw.cancel_retarget"
+    bl_label = "Cancel Retarget"
+    bl_description = "Cancel the active retargeting job cleanly"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        RETARGET_PROGRESS["cancel_requested"] = True
+        return {"FINISHED"}
+
+
+class MW_OT_CopyRigDiagnostic(Operator):
+    bl_idname = "mw.copy_rig_diagnostic"
+    bl_label = "Copy Rig Diagnostic"
+    bl_description = "Copy a compact diagnostic summary of the active rig's bone mapping, constraints, and IK/FK switches to clipboard"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Select an Armature object first.")
+            return {"CANCELLED"}
+        settings = context.scene.motion_weave
+        mapping = get_active_mapping_dict(settings, arm_obj)
+        det_preset, _, core_hits = detect_rig_preset([b.name for b in arm_obj.data.bones])
+        calib = calibrate_rig(
+            arm_obj,
+            mapping,
+            auto_apose_compensation=settings.auto_apose_compensation,
+            scale_height=settings.scale_height,
+        )
+        lines = [
+            f"Rig: {arm_obj.name} | Blender {bpy.app.version_string} | Bones: {len(arm_obj.data.bones)}",
+            f"Preset: {settings.rig_preset} (detected={det_preset}, core={core_hits}/11)",
+            f"World scale: {tuple(round(x, 4) for x in arm_obj.scale)} | hip_h={calib.rig_hip_height:.4f}m floor_z={calib.rig_floor_z:.4f}m",
+            "Mapped bones:",
+        ]
+        for _, sname, bname in calib.ordered_mapped_joints:
+            b = arm_obj.data.bones[bname]
+            pb = arm_obj.pose.bones[bname]
+            cons = [f"{c.type}({getattr(c, 'subtarget', '')},inf={c.influence:.2f}{',MUTE' if c.mute else ''})" for c in pb.constraints]
+            par = b.parent.name if b.parent else "None"
+            lines.append(
+                f"  {sname:14s} -> {bname:18s} parent={par:16s} rot={pb.rotation_mode:10s} inh_rot={b.use_inherit_rotation} cons={cons}"
+            )
+        lines.append("IK/FK properties:")
+        for pb in arm_obj.pose.bones:
+            for k in pb.keys():
+                if any(tok in k.lower() for tok in ("ik", "fk", "hinge", "follow", "iso")):
+                    val = pb[k]
+                    if isinstance(val, (int, float, bool)):
+                        lines.append(f"  {pb.name}[{k!r}] = {val!r}")
+        report = "\n".join(lines)
+        context.window_manager.clipboard = report
+        settings.last_status_message = "Copied rig diagnostic to clipboard!"
+        self.report({"INFO"}, f"Copied rig diagnostic for '{arm_obj.name}' to clipboard.")
+        return {"FINISHED"}
+
+
 class MW_OT_RetargetAnimation(Operator):
     bl_idname = "mw.retarget_animation"
     bl_label = "Retarget Animation"
-    bl_description = "One-click retarget animation from Source Rig (e.g. SOMA) to Target Rig (Mixamo, Rigify, VRM, etc.)"
+    bl_description = "One-click retarget animation from Source Rig (e.g. SOMA) to Target Rig (Mixamo, Rigify, Studio FK, VRM)"
     bl_options = {"REGISTER", "UNDO"}
 
-    def execute(self, context: bpy.types.Context) -> set[str]:
+    def _prepare(self, context: bpy.types.Context) -> dict | None:
         scene = context.scene
         settings = scene.motion_weave
         src = settings.retarget_source
@@ -710,29 +798,33 @@ class MW_OT_RetargetAnimation(Operator):
 
         if src is None or dst is None or src.type != "ARMATURE" or dst.type != "ARMATURE":
             self.report({"ERROR"}, "Choose both a Source Armature and a Target Armature.")
-            return {"CANCELLED"}
+            return None
         if src == dst:
             self.report({"ERROR"}, "Source and Target armatures must be different objects.")
-            return {"CANCELLED"}
+            return None
 
         if context.mode.startswith("EDIT"):
             try:
                 bpy.ops.object.mode_set(mode="OBJECT")
             except Exception:
                 self.report({"ERROR"}, "Exit Edit Mode before retargeting animation.")
-                return {"CANCELLED"}
+                return None
 
         src_preset, src_map, _ = detect_rig_preset([b.name for b in src.data.bones])
-        dst_preset, dst_map, _ = detect_rig_preset([b.name for b in dst.data.bones])
+        if settings.rig_preset == "CUSTOM" and settings.mapped_armature_name == dst.name:
+            dst_preset = "CUSTOM"
+            dst_map = get_active_mapping_dict(settings, dst)
+        else:
+            dst_preset, dst_map, _ = detect_rig_preset([b.name for b in dst.data.bones])
+
         if not src_map.get("Hips") or not dst_map.get("Hips"):
             self.report({"ERROR"}, f"Could not auto-map Hips on source ({src_preset}) or target ({dst_preset}).")
-            return {"CANCELLED"}
+            return None
 
-        f_start = scene.frame_start if settings.retarget_use_scene_range else settings.retarget_frame_start
-        f_end = scene.frame_end if settings.retarget_use_scene_range else settings.retarget_frame_end
+        f_start, f_end = _resolve_retarget_frame_range(scene, settings, src)
         if f_end < f_start:
             self.report({"ERROR"}, "End frame must be >= Start frame.")
-            return {"CANCELLED"}
+            return None
 
         src_calib = calibrate_rig(
             src,
@@ -747,30 +839,190 @@ class MW_OT_RetargetAnimation(Operator):
             scale_height=settings.scale_height,
         )
 
-        saved_frame = scene.frame_current
         frames = list(range(f_start, f_end + 1, max(1, settings.frame_step)))
+        return {
+            "src": src,
+            "dst": dst,
+            "src_preset": src_preset,
+            "dst_preset": dst_preset,
+            "dst_map": dst_map,
+            "src_calib": src_calib,
+            "dst_calib": dst_calib,
+            "frames": frames,
+            "saved_frame": scene.frame_current,
+        }
 
-        root_arr, rot_arr = extract_soma_clip_for_frames(context, src_calib, frames)
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        """Synchronous execution path (used by scripts and headless tests)."""
+        job = self._prepare(context)
+        if job is None:
+            return {"CANCELLED"}
+        scene = context.scene
+        settings = scene.motion_weave
+        dst = job["dst"]
+        frames = job["frames"]
 
-        # Auto-switch target rig limb controllers to FK (Rigify, Studio FK / RIG_*, Auto-Rig Pro)
-        ensure_fk_mode(dst, {b for b in dst_map.values() if b})
+        saved_mods = suspend_rig_deformers(dst)
+        try:
+            root_arr, rot_arr = extract_soma_clip_for_frames(context, job["src_calib"], frames)
+            ensure_fk_mode(dst, {b for b in job["dst_map"].values() if b}, keyframe_at_frame=frames[0])
+            written = apply_soma_clip_to_armature(
+                arm_obj=dst,
+                calib=job["dst_calib"],
+                root_positions_soma=root_arr,
+                global_rot_mats_soma=rot_arr,
+                frames=frames,
+                keyframe_type="KEYFRAME",
+                skip_endpoints=False,
+                frame_step=1,
+            )
+            scene.frame_set(job["saved_frame"])
+        finally:
+            restore_rig_deformers(saved_mods)
 
-        written = apply_soma_clip_to_armature(
-            arm_obj=dst,
-            calib=dst_calib,
-            root_positions_soma=root_arr,
-            global_rot_mats_soma=rot_arr,
-            frames=frames,
-            keyframe_type="KEYFRAME",
-            skip_endpoints=False,
-            frame_step=1,
-        )
-        scene.frame_set(saved_frame)
-        msg = f"Retargeted {written} frames: {src.name} ({src_preset}) -> {dst.name} ({dst_preset})"
+        msg = f"Retargeted {written} frames: {job['src'].name} ({job['src_preset']}) -> {dst.name} ({job['dst_preset']})"
         settings.last_status_message = msg
         self.report({"INFO"}, msg)
         _redraw_ui()
         return {"FINISHED"}
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        """Non-blocking modal execution with live progress bar and ESC cancel in interactive Blender."""
+        if bpy.app.background or context.window is None:
+            return self.execute(context)
+        if RETARGET_PROGRESS["running"]:
+            self.report({"WARNING"}, "A retargeting job is already running.")
+            return {"CANCELLED"}
+
+        job = self._prepare(context)
+        if job is None:
+            return {"CANCELLED"}
+
+        self._job = job
+        self._saved_mods = suspend_rig_deformers(job["dst"])
+        self._cursor = 0
+        self._written = 0
+        self._extracted = False
+        self._root_arr = None
+        self._rot_arr = None
+        self._t0 = time.perf_counter()
+
+        total = len(job["frames"])
+        RETARGET_PROGRESS.update(
+            {
+                "running": True,
+                "done": 0,
+                "total": total,
+                "label": f"Preparing {job['dst'].name} ({total} frames)...",
+                "cancel_requested": False,
+            }
+        )
+        wm = context.window_manager
+        wm.progress_begin(0, max(1, total))
+        self._timer = wm.event_timer_add(0.01, window=context.window)
+        wm.modal_handler_add(self)
+        _redraw_ui()
+        return {"RUNNING_MODAL"}
+
+    def _finish_modal(self, context: bpy.types.Context, cancelled: bool = False, error: str = "") -> set[str]:
+        wm = context.window_manager
+        if getattr(self, "_timer", None) is not None:
+            try:
+                wm.event_timer_remove(self._timer)
+            except Exception:
+                pass
+            self._timer = None
+        try:
+            wm.progress_end()
+        except Exception:
+            pass
+        try:
+            restore_rig_deformers(getattr(self, "_saved_mods", []))
+        except Exception:
+            pass
+        try:
+            context.scene.frame_set(self._job["saved_frame"])
+        except Exception:
+            pass
+
+        RETARGET_PROGRESS.update(
+            {
+                "running": False,
+                "done": self._written,
+                "total": len(self._job["frames"]),
+                "label": "",
+                "cancel_requested": False,
+            }
+        )
+        settings = context.scene.motion_weave
+        if error:
+            settings.last_status_message = f"Retarget failed: {error}"
+            self.report({"ERROR"}, f"Retarget failed: {error}")
+            _redraw_ui()
+            return {"CANCELLED"}
+        if cancelled:
+            msg = f"Retarget cancelled after {self._written}/{len(self._job['frames'])} frames."
+            settings.last_status_message = msg
+            self.report({"WARNING"}, msg)
+            _redraw_ui()
+            return {"CANCELLED"}
+
+        dt = time.perf_counter() - self._t0
+        msg = (
+            f"Retargeted {self._written} frames in {dt:.2f}s: "
+            f"{self._job['src'].name} ({self._job['src_preset']}) -> {self._job['dst'].name} ({self._job['dst_preset']})"
+        )
+        settings.last_status_message = msg
+        self.report({"INFO"}, msg)
+        _redraw_ui()
+        return {"FINISHED"}
+
+    def modal(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        if event.type == "ESC" or RETARGET_PROGRESS.get("cancel_requested"):
+            return self._finish_modal(context, cancelled=True)
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        job = self._job
+        frames = job["frames"]
+        total = len(frames)
+        try:
+            if not self._extracted:
+                self._root_arr, self._rot_arr = extract_soma_clip_for_frames(context, job["src_calib"], frames)
+                ensure_fk_mode(job["dst"], {b for b in job["dst_map"].values() if b}, keyframe_at_frame=frames[0])
+                self._extracted = True
+                RETARGET_PROGRESS["label"] = f"Retargeting 0 / {total} (0%)..."
+                _redraw_ui()
+                return {"RUNNING_MODAL"}
+
+            # Process a small time-budgeted slice (~60 ms per tick) so Blender stays smooth & responsive
+            tick_start = time.perf_counter()
+            while self._cursor < total and (time.perf_counter() - tick_start) < 0.06:
+                end = min(total, self._cursor + 6)
+                w = apply_soma_clip_to_armature(
+                    arm_obj=job["dst"],
+                    calib=job["dst_calib"],
+                    root_positions_soma=self._root_arr[self._cursor : end],
+                    global_rot_mats_soma=self._rot_arr[self._cursor : end],
+                    frames=frames[self._cursor : end],
+                    keyframe_type="KEYFRAME",
+                    skip_endpoints=False,
+                    frame_step=1,
+                )
+                self._written += w
+                self._cursor = end
+
+            pct = int(100.0 * self._cursor / max(1, total))
+            RETARGET_PROGRESS["done"] = self._cursor
+            RETARGET_PROGRESS["label"] = f"Retargeting {self._cursor} / {total} ({pct}%) — ESC to cancel"
+            context.window_manager.progress_update(self._cursor)
+            _redraw_ui()
+
+            if self._cursor >= total:
+                return self._finish_modal(context, cancelled=False)
+            return {"RUNNING_MODAL"}
+        except Exception as exc:
+            return self._finish_modal(context, error=str(exc))
 
 
 CLASSES = (
@@ -791,5 +1043,7 @@ CLASSES = (
     MW_OT_DeleteUserKey,
     MW_OT_ResetBodyPose,
     MW_OT_PromoteFrameToUserKey,
+    MW_OT_CancelRetarget,
+    MW_OT_CopyRigDiagnostic,
     MW_OT_RetargetAnimation,
 )
