@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "motion_weave"
+version = "1.1.0"
+name = "MotionWeave — AI Motion In-Betweening"
+tagline = "Free, customizable local AI motion in-betweening & Text-to-Pose powered by NVIDIA MotionBricks"
+maintainer = "MotionWeave Contributors"
+type = "add-on"
+
+blender_version_min = "4.0.0"
+license = ["SPDX:MIT"]
+
+tags = ["Animation", "Rigging"]
+
+[permissions]
+network = "Download NVIDIA MotionBricks ONNX weights and install onnxruntime on user request"
+files = "Cache downloaded ONNX models, install deps, and import/export bone mapping JSON files"

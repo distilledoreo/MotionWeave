@@ -1,0 +1,349 @@
+"""End-to-end headless Blender test suite for MotionWeave.
+
+Run with:
+    blender --background --python tests/test_blender_e2e.py
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import tempfile
+from pathlib import Path
+
+import bpy
+import numpy as np
+from mathutils import Vector
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import motion_weave
+from motion_weave.keyframe_ops import get_user_keyframe_frames
+from motion_weave.retargeter import calibrate_rig, extract_soma_pose_at_frame
+from motion_weave.rig_presets import detect_rig_preset, load_mapping_json, save_mapping_json
+
+
+def _create_synthetic_mixamo_rig(name: str = "Mixamo_TestRig", scale_cm: bool = True) -> bpy.types.Object:
+    """Create a realistic Mixamo-named armature (optionally with FBX 0.01 scale & 90° X rot)."""
+    arm_data = bpy.data.armatures.new(name)
+    arm_obj = bpy.data.objects.new(name, arm_data)
+    bpy.context.collection.objects.link(arm_obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+    spec = [
+        ("mixamorig:Hips", None, (0.0, 0.0, 0.95), (0.0, 0.0, 1.05)),
+        ("mixamorig:Spine", "mixamorig:Hips", (0.0, 0.0, 1.05), (0.0, 0.0, 1.18)),
+        ("mixamorig:Spine1", "mixamorig:Spine", (0.0, 0.0, 1.18), (0.0, 0.0, 1.32)),
+        ("mixamorig:Spine2", "mixamorig:Spine1", (0.0, 0.0, 1.32), (0.0, 0.0, 1.44)),
+        ("mixamorig:Neck", "mixamorig:Spine2", (0.0, 0.0, 1.44), (0.0, 0.0, 1.54)),
+        ("mixamorig:Head", "mixamorig:Neck", (0.0, 0.0, 1.54), (0.0, 0.0, 1.72)),
+        ("mixamorig:LeftShoulder", "mixamorig:Spine2", (0.03, 0.0, 1.40), (0.16, 0.0, 1.40)),
+        ("mixamorig:LeftArm", "mixamorig:LeftShoulder", (0.16, 0.0, 1.40), (0.44, 0.0, 1.40)),
+        ("mixamorig:LeftForeArm", "mixamorig:LeftArm", (0.44, 0.0, 1.40), (0.70, 0.0, 1.40)),
+        ("mixamorig:LeftHand", "mixamorig:LeftForeArm", (0.70, 0.0, 1.40), (0.82, 0.0, 1.40)),
+        ("mixamorig:RightShoulder", "mixamorig:Spine2", (-0.03, 0.0, 1.40), (-0.16, 0.0, 1.40)),
+        ("mixamorig:RightArm", "mixamorig:RightShoulder", (-0.16, 0.0, 1.40), (-0.44, 0.0, 1.40)),
+        ("mixamorig:RightForeArm", "mixamorig:RightArm", (-0.44, 0.0, 1.40), (-0.70, 0.0, 1.40)),
+        ("mixamorig:RightHand", "mixamorig:RightForeArm", (-0.70, 0.0, 1.40), (-0.82, 0.0, 1.40)),
+        ("mixamorig:LeftUpLeg", "mixamorig:Hips", (0.10, 0.0, 0.90), (0.10, 0.0, 0.48)),
+        ("mixamorig:LeftLeg", "mixamorig:LeftUpLeg", (0.10, 0.0, 0.48), (0.10, 0.0, 0.07)),
+        ("mixamorig:LeftFoot", "mixamorig:LeftLeg", (0.10, 0.0, 0.07), (0.10, -0.13, 0.02)),
+        ("mixamorig:LeftToeBase", "mixamorig:LeftFoot", (0.10, -0.13, 0.02), (0.10, -0.20, 0.02)),
+        ("mixamorig:RightUpLeg", "mixamorig:Hips", (-0.10, 0.0, 0.90), (-0.10, 0.0, 0.48)),
+        ("mixamorig:RightLeg", "mixamorig:RightUpLeg", (-0.10, 0.0, 0.48), (-0.10, 0.0, 0.07)),
+        ("mixamorig:RightFoot", "mixamorig:RightLeg", (-0.10, 0.0, 0.07), (-0.10, -0.13, 0.02)),
+        ("mixamorig:RightToeBase", "mixamorig:RightFoot", (-0.10, -0.13, 0.02), (-0.10, -0.20, 0.02)),
+    ]
+    created = {}
+    s = 100.0 if scale_cm else 1.0
+    for bname, pname, head, tail in spec:
+        b = eb.new(bname)
+        b.head = Vector(head) * s
+        b.tail = Vector(tail) * s
+        if pname:
+            b.parent = created[pname]
+        created[bname] = b
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    if scale_cm:
+        arm_obj.scale = (0.01, 0.01, 0.01)
+    for pb in arm_obj.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+    bpy.context.view_layer.update()
+    return arm_obj
+
+
+def _create_synthetic_rigify_apose_rig(name: str = "Rigify_APose_TestRig") -> bpy.types.Object:
+    """Create a Rigify-FK-style A-pose armature (arms angled 38° downward) with IK_FK props."""
+    arm_data = bpy.data.armatures.new(name)
+    arm_obj = bpy.data.objects.new(name, arm_data)
+    bpy.context.collection.objects.link(arm_obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+    ang = math.radians(38.0)
+    ca, sa = math.cos(ang), math.sin(ang)
+
+    l_arm_h = Vector((0.16, 0.0, 1.42))
+    l_fa_h = l_arm_h + Vector((0.28 * ca, 0.0, -0.28 * sa))
+    l_hand_h = l_fa_h + Vector((0.26 * ca, 0.0, -0.26 * sa))
+    l_hand_t = l_hand_h + Vector((0.10 * ca, 0.0, -0.10 * sa))
+
+    r_arm_h = Vector((-0.16, 0.0, 1.42))
+    r_fa_h = r_arm_h + Vector((-0.28 * ca, 0.0, -0.28 * sa))
+    r_hand_h = r_fa_h + Vector((-0.26 * ca, 0.0, -0.26 * sa))
+    r_hand_t = r_hand_h + Vector((-0.10 * ca, 0.0, -0.10 * sa))
+
+    spec = [
+        ("root", None, (0.0, 0.0, 0.0), (0.0, 0.3, 0.0)),
+        ("torso", "root", (0.0, 0.0, 0.96), (0.0, 0.0, 1.08)),
+        ("spine_fk.001", "torso", (0.0, 0.0, 1.08), (0.0, 0.0, 1.20)),
+        ("spine_fk.002", "spine_fk.001", (0.0, 0.0, 1.20), (0.0, 0.0, 1.32)),
+        ("spine_fk.003", "spine_fk.002", (0.0, 0.0, 1.32), (0.0, 0.0, 1.45)),
+        ("neck", "spine_fk.003", (0.0, 0.0, 1.45), (0.0, 0.0, 1.56)),
+        ("head", "neck", (0.0, 0.0, 1.56), (0.0, 0.0, 1.74)),
+        ("shoulder.L", "spine_fk.003", (0.03, 0.0, 1.42), tuple(l_arm_h)),
+        ("upper_arm_fk.L", "shoulder.L", tuple(l_arm_h), tuple(l_fa_h)),
+        ("forearm_fk.L", "upper_arm_fk.L", tuple(l_fa_h), tuple(l_hand_h)),
+        ("hand_fk.L", "forearm_fk.L", tuple(l_hand_h), tuple(l_hand_t)),
+        ("shoulder.R", "spine_fk.003", (-0.03, 0.0, 1.42), tuple(r_arm_h)),
+        ("upper_arm_fk.R", "shoulder.R", tuple(r_arm_h), tuple(r_fa_h)),
+        ("forearm_fk.R", "upper_arm_fk.R", tuple(r_fa_h), tuple(r_hand_h)),
+        ("hand_fk.R", "forearm_fk.R", tuple(r_hand_h), tuple(r_hand_t)),
+        ("thigh_fk.L", "torso", (0.10, 0.0, 0.92), (0.10, 0.0, 0.49)),
+        ("shin_fk.L", "thigh_fk.L", (0.10, 0.0, 0.49), (0.10, 0.0, 0.07)),
+        ("foot_fk.L", "shin_fk.L", (0.10, 0.0, 0.07), (0.10, -0.13, 0.02)),
+        ("toe_fk.L", "foot_fk.L", (0.10, -0.13, 0.02), (0.10, -0.20, 0.02)),
+        ("thigh_fk.R", "torso", (-0.10, 0.0, 0.92), (-0.10, 0.0, 0.49)),
+        ("shin_fk.R", "thigh_fk.R", (-0.10, 0.0, 0.49), (-0.10, 0.0, 0.07)),
+        ("foot_fk.R", "shin_fk.R", (-0.10, 0.0, 0.07), (-0.10, -0.13, 0.02)),
+        ("toe_fk.R", "foot_fk.R", (-0.10, -0.13, 0.02), (-0.10, -0.20, 0.02)),
+    ]
+    created = {}
+    for bname, pname, head, tail in spec:
+        b = eb.new(bname)
+        b.head = Vector(head)
+        b.tail = Vector(tail)
+        if pname:
+            b.parent = created[pname]
+        created[bname] = b
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Add Rigify-style IK_FK property on limb roots
+    for bname in ("upper_arm_fk.L", "upper_arm_fk.R", "thigh_fk.L", "thigh_fk.R"):
+        arm_obj.pose.bones[bname]["IK_FK"] = 0.0
+    bpy.context.view_layer.update()
+    return arm_obj
+
+
+def run_all_tests() -> None:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    # 1. Register addon cleanly
+    motion_weave.register()
+    assert hasattr(bpy.context.scene, "motion_weave")
+    print("[PASS] Add-on registration")
+
+    # 2. Create SOMA rig + Demo keyposes
+    res = bpy.ops.mw.create_soma_rig()
+    assert res == {"FINISHED"}
+    soma_obj = bpy.context.active_object
+    assert soma_obj.type == "ARMATURE"
+    assert len(soma_obj.data.bones) == 30
+
+    res = bpy.ops.mw.create_demo_keyposes()
+    assert res == {"FINISHED"}
+    user_frames = get_user_keyframe_frames(soma_obj, {b.name for b in soma_obj.data.bones})
+    assert user_frames == [1, 35, 70], f"Unexpected demo frames: {user_frames}"
+    print("[PASS] SOMA rig & demo keyposes creation")
+
+    # 3. Record exact user keyframe poses before AI generation
+    settings = bpy.context.scene.motion_weave
+    _, soma_map, _ = detect_rig_preset([b.name for b in soma_obj.data.bones])
+    soma_calib = calibrate_rig(soma_obj, soma_map)
+    before_p1 = extract_soma_pose_at_frame(bpy.context, soma_calib, 1)
+    before_p35 = extract_soma_pose_at_frame(bpy.context, soma_calib, 35)
+    before_p70 = extract_soma_pose_at_frame(bpy.context, soma_calib, 70)
+
+    # 4. Run Generate In-Betweens (real MotionBricks ONNX inference!)
+    settings.apply_ground_clamp = True
+    res = bpy.ops.mw.generate_inbetweens()
+    assert res == {"FINISHED"}, "Generate In-Betweens failed!"
+    print("[PASS] Generate In-Betweens on SOMA rig:", settings.last_status_message)
+
+    # 5. Verify user keyframes untouched AND intermediate frames are GENERATED with smooth motion
+    after_user_frames = get_user_keyframe_frames(soma_obj, {b.name for b in soma_obj.data.bones})
+    assert after_user_frames == [1, 35, 70], f"User keyframes mutated: {after_user_frames}"
+
+    after_p1 = extract_soma_pose_at_frame(bpy.context, soma_calib, 1)
+    after_p35 = extract_soma_pose_at_frame(bpy.context, soma_calib, 35)
+    after_p70 = extract_soma_pose_at_frame(bpy.context, soma_calib, 70)
+    np.testing.assert_allclose(after_p1.root_pos, before_p1.root_pos, atol=1e-4)
+    np.testing.assert_allclose(after_p35.root_pos, before_p35.root_pos, atol=1e-4)
+    np.testing.assert_allclose(after_p70.root_pos, before_p70.root_pos, atol=1e-4)
+
+    # Check frame 18 (mid first span) actually moved smoothly between frame 1 and frame 35
+    mid_p18 = extract_soma_pose_at_frame(bpy.context, soma_calib, 18)
+    assert 0.1 < mid_p18.root_pos[2] < 1.2, f"Mid frame root Z unexpected: {mid_p18.root_pos}"
+
+    # 6. Test Lock Frame (Promote frame 18 to permanent user keyframe)
+    bpy.context.scene.frame_set(18)
+    res = bpy.ops.mw.promote_frame_to_user()
+    assert res == {"FINISHED"}
+    promoted_frames = get_user_keyframe_frames(soma_obj, {b.name for b in soma_obj.data.bones})
+    assert 18 in promoted_frames
+    print("[PASS] Lock Frame promoted frame 18 to user keyframe")
+
+    # 7. Test One-Click Retargeting: SOMA -> Mixamo (0.01 scale FBX) & SOMA -> Rigify (A-pose FK)
+    mixamo_obj = _create_synthetic_mixamo_rig("Mixamo_TestRig", scale_cm=True)
+    rigify_obj = _create_synthetic_rigify_apose_rig("Rigify_APose_TestRig")
+
+    det_m, mp_m, core_m = detect_rig_preset([b.name for b in mixamo_obj.data.bones])
+    det_r, mp_r, core_r = detect_rig_preset([b.name for b in rigify_obj.data.bones])
+    assert det_m == "MIXAMO" and core_m == 11, f"Mixamo detect failed: {det_m}, {core_m}"
+    assert det_r == "RIGIFY_FK" and core_r == 11, f"Rigify detect failed: {det_r}, {core_r}"
+
+    # Retarget SOMA -> Mixamo
+    settings.retarget_source = soma_obj
+    settings.retarget_target = mixamo_obj
+    settings.retarget_use_scene_range = False
+    settings.retarget_frame_start = 1
+    settings.retarget_frame_end = 70
+    res = bpy.ops.mw.retarget_animation()
+    assert res == {"FINISHED"}
+    assert mixamo_obj.animation_data is not None and mixamo_obj.animation_data.action is not None
+    mix_calib = calibrate_rig(mixamo_obj, mp_m)
+    mix_p70 = extract_soma_pose_at_frame(bpy.context, mix_calib, 70)
+    np.testing.assert_allclose(mix_p70.root_pos, after_p70.root_pos, atol=0.05)
+    print("[PASS] One-Click Retarget SOMA -> Mixamo (0.01 FBX scale)")
+
+    # Retarget SOMA -> Rigify A-Pose FK
+    settings.retarget_target = rigify_obj
+    res = bpy.ops.mw.retarget_animation()
+    assert res == {"FINISHED"}
+    assert rigify_obj.pose.bones["upper_arm_fk.L"]["IK_FK"] == 1.0
+    rig_calib = calibrate_rig(rigify_obj, mp_r, auto_apose_compensation=True)
+    rig_p35 = extract_soma_pose_at_frame(bpy.context, rig_calib, 35)
+    np.testing.assert_allclose(rig_p35.root_pos, after_p35.root_pos, atol=0.05)
+    print("[PASS] One-Click Retarget SOMA -> Rigify A-Pose FK (auto IK_FK switch + A-pose comp)")
+
+    # 8. Test Clear Generated preserves user keyframes on SOMA
+    bpy.ops.object.select_all(action="DESELECT")
+    soma_obj.select_set(True)
+    bpy.context.view_layer.objects.active = soma_obj
+    res = bpy.ops.mw.clear_generated()
+    assert res == {"FINISHED"}
+    remaining = get_user_keyframe_frames(soma_obj, {b.name for b in soma_obj.data.bones})
+    assert remaining == [1, 18, 35, 70], f"Expected [1, 18, 35, 70] after clear, got {remaining}"
+    # Verify NO generated keyframes remain
+    from motion_weave.retargeter import get_generated_keyframe_type
+    gen_type = get_generated_keyframe_type()
+    for fc in soma_obj.animation_data.action.fcurves:
+        assert all(kp.type != gen_type for kp in fc.keyframe_points)
+    print("[PASS] Clear Generated preserved user keyframes and removed all GENERATED keys")
+
+    # 9. Test direct AI In-Betweening on Mixamo rig (no SOMA intermediary needed by user!)
+    bpy.ops.object.select_all(action="DESELECT")
+    mixamo_obj.select_set(True)
+    bpy.context.view_layer.objects.active = mixamo_obj
+    mixamo_obj.animation_data_clear()
+    bpy.ops.mw.auto_detect_mapping()
+
+    # Key frame 1 (rest) and frame 30 (moved forward 1.2m in Blender -Y)
+    hips_m = mixamo_obj.pose.bones["mixamorig:Hips"]
+    hips_m.location = (0.0, 0.0, 0.0)
+    for pb in mixamo_obj.pose.bones:
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.keyframe_insert("rotation_quaternion", frame=1)
+    hips_m.keyframe_insert("location", frame=1)
+
+    # Move hips 1.2m forward (-Y in Blender world -> 120 cm in Mixamo 0.01-scaled armature space)
+    b_rot = hips_m.bone.matrix_local.to_3x3()
+    hips_m.location = b_rot.transposed() @ Vector((0.0, -120.0, 0.0))
+    for pb in mixamo_obj.pose.bones:
+        pb.keyframe_insert("rotation_quaternion", frame=30)
+    hips_m.keyframe_insert("location", frame=30)
+
+    res = bpy.ops.mw.generate_inbetweens()
+    assert res == {"FINISHED"}
+    print("[PASS] Direct AI In-Betweening on Mixamo rig:", settings.last_status_message)
+
+    # 10. Test Text-to-Pose: Copy System Prompt, Paste JSON from Clipboard, Offline Presets, Mirror, and AI In-Betweening!
+    bpy.ops.object.select_all(action="DESELECT")
+    soma_obj.select_set(True)
+    bpy.context.view_layer.objects.active = soma_obj
+    soma_obj.animation_data_clear()
+
+    # Copy System Prompt
+    from motion_weave import pose_ops
+
+    res = bpy.ops.mw.copy_system_prompt()
+    assert res == {"FINISHED"}
+    copied_prompt = bpy.context.window_manager.clipboard or pose_ops.LAST_COPIED_TEXT
+    assert "COORDINATE & NEUTRAL POSE CONVENTION" in copied_prompt
+    print("[PASS] Copy System Prompt to clipboard")
+
+    # Apply offline preset at frame 1
+    bpy.context.scene.frame_set(1)
+    settings.offline_pose_preset = "NEUTRAL_STAND"
+    res = bpy.ops.mw.apply_offline_preset()
+    assert res == {"FINISHED"}
+
+    # Simulate pasting an LLM markdown-fenced JSON response at frame 35 (moved forward 1.2m into crouch)
+    bpy.context.scene.frame_set(35)
+    sample_llm_json = '''```json
+    {
+      "root": { "offset_forward": 1.2, "offset_left": 0.2, "facing_yaw": 30.0, "hips_height": "auto" },
+      "pelvis": { "pitch": 20.0, "roll": 0.0, "yaw": 0.0 },
+      "spine": { "pitch": 20.0, "roll": 0.0, "yaw": 0.0 },
+      "neck_head": { "pitch": -30.0, "roll": 0.0, "yaw": 0.0 },
+      "left_arm": { "shoulder_pitch": 40.0, "shoulder_abduct": 25.0, "elbow_bend": 80.0 },
+      "right_arm": { "shoulder_pitch": 35.0, "shoulder_abduct": 25.0, "elbow_bend": 85.0 },
+      "left_leg": { "hip_pitch": 65.0, "hip_abduct": 15.0, "knee_bend": 95.0, "ankle_pitch": 15.0 },
+      "right_leg": { "hip_pitch": 55.0, "hip_abduct": 15.0, "knee_bend": 95.0, "ankle_pitch": 20.0 }
+    }
+    ```'''
+    res = bpy.ops.mw.apply_pose_clipboard(json_text=sample_llm_json)
+    assert res == {"FINISHED"}
+
+    # Copy Current Pose JSON + Mirror Pose at frame 70
+    res = bpy.ops.mw.copy_current_pose_prompt()
+    assert res == {"FINISHED"}
+    copied_pose = bpy.context.window_manager.clipboard or pose_ops.LAST_COPIED_TEXT
+    assert '"pelvis"' in copied_pose
+    bpy.context.scene.frame_set(70)
+    res = bpy.ops.mw.mirror_current_pose()
+    assert res == {"FINISHED"}
+
+    # Generate MotionBricks AI in-betweens directly between the Text-to-Pose keyframes!
+    res = bpy.ops.mw.generate_inbetweens()
+    assert res == {"FINISHED"}
+    print("[PASS] Text-to-Pose Clipboard JSON + Offline Preset + Mirror + MotionBricks In-Betweening:", settings.last_status_message)
+
+    # 11. Test Bone Mapping JSON Export / Import
+    with tempfile.TemporaryDirectory() as tmpdir:
+        jpath = Path(tmpdir) / "custom_map.json"
+        save_mapping_json(jpath, "MIXAMO", mp_m)
+        loaded_preset, loaded_map = load_mapping_json(jpath)
+        assert loaded_preset == "MIXAMO"
+        assert loaded_map["Hips"] == "mixamorig:Hips"
+    print("[PASS] Bone Mapping JSON export/import")
+
+    # 12. Clean unregister
+    motion_weave.unregister()
+    assert not hasattr(bpy.context.scene, "motion_weave")
+    print("[PASS] Clean unregister")
+    print("\n=== ALL BLENDER END-TO-END TESTS PASSED ===")
+
+
+if __name__ == "__main__":
+    run_all_tests()

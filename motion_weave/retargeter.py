@@ -1,0 +1,418 @@
+"""Bidirectional Blender Armature <-> SOMA pose extractor, A-pose compensator, and keyframe writer."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Quaternion, Vector
+
+from .inference import SomaPose
+from .soma_constants import (
+    SOMA_DEFAULT_HIP_HEIGHT,
+    SOMA_JOINT_INDEX,
+    SOMA_JOINT_NAMES,
+    SOMA_NUM_JOINTS,
+    SOMA_PARENT_INDICES,
+    SOMA_TPOSE_GLOBAL_ROTATIONS,
+)
+from .soma_math import R_BLENDER_TO_SOMA, R_SOMA_TO_BLENDER, normalize
+
+# Arm chains eligible for automatic A-pose -> T-pose compensation (joint, child_joint, canonical_soma_dir)
+_APOSE_CHAINS = (
+    ("LeftArm", "LeftForeArm", np.array([1.0, 0.0, 0.0], dtype=np.float32)),
+    ("LeftForeArm", "LeftHand", np.array([1.0, 0.0, 0.0], dtype=np.float32)),
+    ("RightArm", "RightForeArm", np.array([-1.0, 0.0, 0.0], dtype=np.float32)),
+    ("RightForeArm", "RightHand", np.array([-1.0, 0.0, 0.0], dtype=np.float32)),
+)
+
+
+def _rotation_between_vectors(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+    """Return 3x3 shortest-arc rotation matrix rotating unit vector v_from to v_to."""
+    a = normalize(v_from.astype(np.float64))
+    b = normalize(v_to.astype(np.float64))
+    dot = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    if dot > 0.9999:
+        return np.eye(3, dtype=np.float32)
+    if dot < -0.9999:
+        return np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+    axis = np.cross(a, b)
+    axis_len = float(np.linalg.norm(axis))
+    if axis_len < 1e-7:
+        return np.eye(3, dtype=np.float32)
+    axis /= axis_len
+    angle = math.acos(dot)
+    c = math.cos(angle)
+    s = math.sin(angle)
+    x, y, z = axis
+    K = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
+    R = np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+    return R.astype(np.float32)
+
+
+def _mat3_from_blender(m: Matrix) -> np.ndarray:
+    """Convert a Blender 3x3 or 4x4 Matrix to a normalized float32 NumPy 3x3 rotation matrix."""
+    m3 = m.to_3x3().normalized()
+    return np.array(
+        [
+            [m3[0][0], m3[0][1], m3[0][2]],
+            [m3[1][0], m3[1][1], m3[1][2]],
+            [m3[2][0], m3[2][1], m3[2][2]],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _vec3_from_blender(v: Vector) -> np.ndarray:
+    return np.array([v.x, v.y, v.z], dtype=np.float32)
+
+
+@dataclass
+class RigCalibration:
+    """Precomputed rest-pose conversion data between a Blender Armature and SOMA model space."""
+
+    arm_obj: bpy.types.Object
+    mapping: dict[str, str]  # SOMA joint name -> Blender bone name (or "")
+    bone_to_soma_basis: dict[str, np.ndarray]  # SOMA joint name -> (3, 3) M such that R_soma = R_bone_soma @ M
+    rig_hip_height: float
+    rig_floor_z: float
+    scale_rig_to_soma: float
+    arm_world_mat: Matrix
+    arm_world_inv: Matrix
+    arm_world_rot_np: np.ndarray  # (3, 3) normalized rotation of arm_obj.matrix_world
+    ordered_mapped_joints: list[tuple[int, str, str]]  # (soma_idx, soma_name, bone_name) sorted top-down in rig hierarchy
+
+
+def calibrate_rig(
+    arm_obj: bpy.types.Object,
+    mapping: dict[str, str],
+    auto_apose_compensation: bool = True,
+    scale_height: bool = True,
+) -> RigCalibration:
+    """Compute exact rest-pose basis matrices and height scaling for any Blender Armature."""
+    if arm_obj.type != "ARMATURE":
+        raise ValueError(f"Object {arm_obj.name!r} is not an Armature.")
+
+    arm_world = arm_obj.matrix_world.copy()
+    arm_world_inv = arm_world.inverted()
+    arm_world_rot_np = _mat3_from_blender(arm_world)
+
+    bones = arm_obj.data.bones
+    # Rest head positions and rotations in SOMA Y-up space
+    rest_pos_soma: dict[str, np.ndarray] = {}
+    rest_rot_soma: dict[str, np.ndarray] = {}
+    rest_pos_blender: dict[str, np.ndarray] = {}
+
+    for jname in SOMA_JOINT_NAMES:
+        bname = mapping.get(jname, "")
+        if not bname or bname not in bones:
+            continue
+        bone = bones[bname]
+        m_world = arm_world @ bone.matrix_local
+        p_b = _vec3_from_blender(m_world.translation)
+        r_b = _mat3_from_blender(m_world)
+        rest_pos_blender[jname] = p_b
+        rest_pos_soma[jname] = R_BLENDER_TO_SOMA @ p_b
+        rest_rot_soma[jname] = R_BLENDER_TO_SOMA @ r_b
+
+    # Estimate floor Z and hip height in Blender meters
+    foot_zs = []
+    for fj in ("LeftToeBase", "RightToeBase", "LeftFoot", "RightFoot"):
+        if fj in rest_pos_blender:
+            foot_zs.append(float(rest_pos_blender[fj][2]))
+    # Account for ankle height (~0.075m) if only Foot and no ToeBase mapped
+    if "LeftToeBase" in rest_pos_blender or "RightToeBase" in rest_pos_blender:
+        rig_floor_z = min(foot_zs) - 0.024 if foot_zs else 0.0
+    elif foot_zs:
+        rig_floor_z = min(foot_zs) - 0.075
+    else:
+        rig_floor_z = float(arm_world.translation.z)
+
+    hips_z = float(rest_pos_blender["Hips"][2]) if "Hips" in rest_pos_blender else (rig_floor_z + SOMA_DEFAULT_HIP_HEIGHT)
+    rig_hip_height = max(0.15, hips_z - rig_floor_z)
+    scale_rig_to_soma = (SOMA_DEFAULT_HIP_HEIGHT / rig_hip_height) if scale_height else 1.0
+
+    # Optional automatic A-pose arm compensation (for Rigify, VRM, UE Mannequin, etc.)
+    apose_rot_soma: dict[str, np.ndarray] = {}
+    if auto_apose_compensation:
+        for parent_j, child_j, target_dir in _APOSE_CHAINS:
+            if parent_j in rest_pos_soma and child_j in rest_pos_soma:
+                vec = rest_pos_soma[child_j] - rest_pos_soma[parent_j]
+                if float(np.linalg.norm(vec)) > 1e-4:
+                    # Measure deviation from horizontal T-pose direction
+                    cos_ang = float(np.dot(normalize(vec), target_dir))
+                    if cos_ang < 0.996:  # > ~5 degrees off T-pose
+                        apose_rot_soma[parent_j] = _rotation_between_vectors(vec, target_dir)
+        # Propagate forearm A-pose rotation to hand if forearm was angled
+        if "LeftForeArm" in apose_rot_soma:
+            apose_rot_soma["LeftHand"] = apose_rot_soma["LeftForeArm"]
+        if "RightForeArm" in apose_rot_soma:
+            apose_rot_soma["RightHand"] = apose_rot_soma["RightForeArm"]
+
+    # Build bone-to-SOMA basis matrix M for every mapped joint:
+    # R_soma_global = R_bone_soma @ M
+    bone_to_soma_basis: dict[str, np.ndarray] = {}
+    for j, jname in enumerate(SOMA_JOINT_NAMES):
+        if jname not in rest_rot_soma:
+            continue
+        r_rest = rest_rot_soma[jname]
+        if jname in apose_rot_soma:
+            r_eff_tpose = apose_rot_soma[jname] @ r_rest
+        else:
+            r_eff_tpose = r_rest
+        bone_to_soma_basis[jname] = r_eff_tpose.T @ SOMA_TPOSE_GLOBAL_ROTATIONS[j]
+
+    # Sort mapped bones top-down by Blender armature hierarchy depth
+    def _bone_depth(bname: str) -> int:
+        depth = 0
+        b = bones[bname]
+        while b.parent is not None:
+            depth += 1
+            b = b.parent
+        return depth
+
+    ordered: list[tuple[int, str, str]] = []
+    for j, jname in enumerate(SOMA_JOINT_NAMES):
+        bname = mapping.get(jname, "")
+        if bname and bname in bones:
+            ordered.append((j, jname, bname))
+    ordered.sort(key=lambda item: (_bone_depth(item[2]), item[0]))
+
+    return RigCalibration(
+        arm_obj=arm_obj,
+        mapping=dict(mapping),
+        bone_to_soma_basis=bone_to_soma_basis,
+        rig_hip_height=rig_hip_height,
+        rig_floor_z=rig_floor_z,
+        scale_rig_to_soma=scale_rig_to_soma,
+        arm_world_mat=arm_world,
+        arm_world_inv=arm_world_inv,
+        arm_world_rot_np=arm_world_rot_np,
+        ordered_mapped_joints=ordered,
+    )
+
+
+def extract_soma_pose_at_current_frame(calib: RigCalibration) -> SomaPose:
+    """Read the active Blender Armature pose at the current evaluated frame as a SomaPose."""
+    pose_bones = calib.arm_obj.pose.bones
+    global_rots = np.empty((SOMA_NUM_JOINTS, 3, 3), dtype=np.float32)
+    root_pos_soma = np.array([0.0, SOMA_DEFAULT_HIP_HEIGHT, 0.0], dtype=np.float32)
+
+    # First pass: compute global SOMA rotations for all mapped joints
+    mapped_mask = np.zeros(SOMA_NUM_JOINTS, dtype=bool)
+    for j, jname in enumerate(SOMA_JOINT_NAMES):
+        bname = calib.mapping.get(jname, "")
+        if not bname or bname not in pose_bones or jname not in calib.bone_to_soma_basis:
+            continue
+        pb = pose_bones[bname]
+        m_world = calib.arm_world_mat @ pb.matrix
+        r_b_soma = R_BLENDER_TO_SOMA @ _mat3_from_blender(m_world)
+        global_rots[j] = r_b_soma @ calib.bone_to_soma_basis[jname]
+        mapped_mask[j] = True
+
+        if j == 0:  # Hips root position
+            p_b = _vec3_from_blender(m_world.translation)
+            # Shift relative to rig floor and scale to SOMA meters
+            p_b_rel = np.array(
+                [p_b[0], p_b[1], p_b[2] - calib.rig_floor_z],
+                dtype=np.float32,
+            ) * calib.scale_rig_to_soma
+            root_pos_soma = R_BLENDER_TO_SOMA @ p_b_rel
+
+    # Second pass: fill any unmapped joints by inheriting parent rotation + canonical T-pose offset
+    if not mapped_mask[0]:
+        global_rots[0] = SOMA_TPOSE_GLOBAL_ROTATIONS[0].copy()
+    for j in range(1, SOMA_NUM_JOINTS):
+        if mapped_mask[j]:
+            continue
+        p = SOMA_PARENT_INDICES[j]
+        # R_child = R_parent @ (R_tpose_parent^T @ R_tpose_child)
+        rel_tpose = SOMA_TPOSE_GLOBAL_ROTATIONS[p].T @ SOMA_TPOSE_GLOBAL_ROTATIONS[j]
+        global_rots[j] = global_rots[p] @ rel_tpose
+
+    return SomaPose(root_pos=root_pos_soma, global_rot_mats=global_rots)
+
+
+def extract_soma_pose_at_frame(
+    context: bpy.types.Context,
+    calib: RigCalibration,
+    frame: int,
+) -> SomaPose:
+    """Evaluate the scene at `frame` and extract the corresponding SomaPose."""
+    context.scene.frame_set(frame)
+    return extract_soma_pose_at_current_frame(calib)
+
+
+def _np_mat3_to_blender(m: np.ndarray) -> Matrix:
+    return Matrix(
+        (
+            (float(m[0, 0]), float(m[0, 1]), float(m[0, 2])),
+            (float(m[1, 0]), float(m[1, 1]), float(m[1, 2])),
+            (float(m[2, 0]), float(m[2, 1]), float(m[2, 2])),
+        )
+    )
+
+
+def get_generated_keyframe_type() -> str:
+    """Return 'GENERATED' on Blender 4.1+ or 'JITTER' on Blender 3.6-4.0."""
+    try:
+        items = bpy.types.Keyframe.bl_rna.properties["type"].enum_items
+        if "GENERATED" in items:
+            return "GENERATED"
+    except Exception:
+        pass
+    return "JITTER"
+
+
+def apply_soma_clip_to_armature(
+    arm_obj: bpy.types.Object,
+    calib: RigCalibration,
+    root_positions_soma: np.ndarray,
+    global_rot_mats_soma: np.ndarray,
+    frames: list[int],
+    keyframe_type: str | None = None,
+    skip_endpoints: bool = False,
+    frame_step: int = 1,
+) -> int:
+    """Write a SOMA motion clip onto a Blender Armature as keyframes.
+
+    Uses analytical top-down bone hierarchy computation (no per-bone depsgraph overhead)
+    and preserves quaternion sign & Euler continuity across frames.
+
+    Returns:
+        Number of frames written.
+    """
+    if arm_obj.animation_data is None:
+        arm_obj.animation_data_create()
+    if arm_obj.animation_data.action is None:
+        arm_obj.animation_data.action = bpy.data.actions.new(f"{arm_obj.name}_Action")
+    action = arm_obj.animation_data.action
+
+    bones = arm_obj.data.bones
+    pose_bones = arm_obj.pose.bones
+    arm_rot_inv_bl = _np_mat3_to_blender(calib.arm_world_rot_np.T)
+    inv_scale = 1.0 / max(calib.scale_rig_to_soma, 1e-6)
+
+    # Precompute rest matrices and parent rest inverses for all bones in the armature
+    rest_mats = {b.name: b.matrix_local.copy() for b in bones}
+    rest_inv = {b.name: b.matrix_local.inverted() for b in bones}
+
+    # Precompute all bones sorted by hierarchy depth so intermediate unmapped bones propagate cleanly
+    all_bones_ordered = list(bones)
+
+    def _depth(b: bpy.types.Bone) -> int:
+        d = 0
+        curr = b
+        while curr.parent is not None:
+            d += 1
+            curr = curr.parent
+        return d
+
+    all_bones_ordered.sort(key=_depth)
+
+    # Reverse map: bone_name -> (soma_idx, soma_name)
+    bone_to_soma_entry: dict[str, tuple[int, str]] = {
+        bname: (j, jname) for j, jname, bname in calib.ordered_mapped_joints
+    }
+
+    # Track previous frame rotations per bone to avoid 360° quaternion flips / Euler jumps
+    prev_quats: dict[str, Quaternion] = {}
+    prev_eulers: dict[str, object] = {}
+
+    num_frames = len(frames)
+    written_frames: list[int] = []
+    step = max(1, int(frame_step))
+
+    for i, frame in enumerate(frames):
+        if skip_endpoints and (i == 0 or i == num_frames - 1):
+            continue
+        if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
+            continue
+
+        # Compute world-space pose matrices top-down for every bone in this frame
+        pose_mats_arm: dict[str, Matrix] = {}
+
+        for bone in all_bones_ordered:
+            bname = bone.name
+            pb = pose_bones[bname]
+
+            if bone.parent is not None:
+                m_base = pose_mats_arm[bone.parent.name] @ (rest_inv[bone.parent.name] @ rest_mats[bname])
+            else:
+                m_base = rest_mats[bname].copy()
+
+            entry = bone_to_soma_entry.get(bname)
+            if entry is None:
+                # Unmapped bone keeps its current pose_basis (usually identity)
+                pose_mats_arm[bname] = m_base @ pb.matrix_basis
+                continue
+
+            soma_idx, soma_name = entry
+            basis_m = calib.bone_to_soma_basis[soma_name]
+
+            # Desired bone rotation in SOMA Y-up -> Blender World -> Armature space
+            r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
+            r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
+            r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
+
+            m_base_rot = m_base.to_3x3().normalized()
+            r_basis = m_base_rot.inverted() @ r_arm_target
+            q_basis = r_basis.to_quaternion().normalized()
+
+            # Sign continuity with previous frame
+            if bname in prev_quats and q_basis.dot(prev_quats[bname]) < 0.0:
+                q_basis = -q_basis
+            prev_quats[bname] = q_basis.copy()
+
+            # Root translation (Hips only)
+            t_basis = Vector((0.0, 0.0, 0.0))
+            if soma_idx == 0:
+                p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
+                p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
+                p_arm_target = calib.arm_world_inv @ p_world
+                t_basis = m_base.inverted() @ p_arm_target
+
+            # Compose resulting armature-space pose matrix for children
+            m_basis = Matrix.Translation(t_basis) @ q_basis.to_matrix().to_4x4()
+            pose_mats_arm[bname] = m_base @ m_basis
+
+            # Apply and keyframe respecting the bone's rotation_mode
+            if pb.rotation_mode == "QUATERNION":
+                pb.rotation_quaternion = q_basis
+                pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+            elif pb.rotation_mode == "AXIS_ANGLE":
+                axis, ang = q_basis.to_axis_angle()
+                pb.rotation_axis_angle = (ang, axis.x, axis.y, axis.z)
+                pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+            else:
+                eul = q_basis.to_euler(pb.rotation_mode, prev_eulers.get(bname)) if bname in prev_eulers else q_basis.to_euler(pb.rotation_mode)
+                prev_eulers[bname] = eul.copy()
+                pb.rotation_euler = eul
+                pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+            if soma_idx == 0:
+                pb.location = t_basis
+                pb.keyframe_insert(data_path="location", frame=frame)
+
+        written_frames.append(frame)
+
+    # Tag written keyframes with keyframe_type (e.g. 'GENERATED' / 'JITTER' so Clear Generated works cleanly!)
+    if written_frames and action is not None:
+        resolved_type = keyframe_type or get_generated_keyframe_type()
+        written_set = set(written_frames)
+        mapped_bone_names = {bname for _, _, bname in calib.ordered_mapped_joints}
+        for fc in action.fcurves:
+            # Only tag F-curves belonging to mapped pose bones
+            if not fc.data_path.startswith('pose.bones["'):
+                continue
+            bname = fc.data_path.split('"', 2)[1]
+            if bname not in mapped_bone_names:
+                continue
+            for kp in fc.keyframe_points:
+                f_int = int(round(kp.co.x))
+                if abs(kp.co.x - f_int) < 0.01 and f_int in written_set:
+                    kp.type = resolved_type
+
+    return len(written_frames)
