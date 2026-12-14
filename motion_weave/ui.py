@@ -12,6 +12,7 @@ from .model_manager import (
     resolve_blazepose_model_path,
     resolve_model_path,
 )
+from .pose_gallery import resolve_selected_library_entry
 from .preferences import get_addon_prefs
 from .properties import get_active_mapping_dict
 from .soma_constants import SOMA_JOINT_NAMES
@@ -187,21 +188,59 @@ class MW_PT_TextToPosePanel(Panel):
         bp_ready = resolve_blazepose_model_path(cache_dir) is not None
         snap = TASK_STATE.snapshot()
 
-        # 1. Local 3D Image-to-Pose (MediaPipe BlazePose 3D — 5.6 MB, ~15 ms CPU!)
-        img_box = layout.box()
-        img_box.label(text="Image-to-Pose (BlazePose 3D, ~5.6 MB)", icon="IMAGE_DATA")
+        # 1. Bundled Visual Pose Library (Royalty-Free Studio Photos + BlazePose 3D)
+        lib_box = layout.box()
+        lib_box.label(text="Visual Pose Library (BlazePose 3D)", icon="ASSET_MANAGER")
         if not bp_ready:
-            dl_row = img_box.row(align=True)
+            dl_row = lib_box.row(align=True)
             dl_row.enabled = not snap["running"]
             dl_row.operator("mw.download_blazepose", text="Download BlazePose 3D (~5.6 MB)", icon="IMPORT")
+
+        cat_row = lib_box.row(align=True)
+        cat_row.prop(settings, "pose_library_category", text="")
+        cat_row.operator("mw.refresh_pose_library", text="", icon="FILE_REFRESH")
+
+        lib_box.template_icon_view(
+            settings,
+            "pose_library_item",
+            show_labels=True,
+            scale=5.5,
+            scale_popup=5.0,
+        )
+
+        entry = resolve_selected_library_entry(settings)
+        if entry is not None:
+            lib_box.label(text=entry.name, icon="POSE_HLT")
+
+        trow = lib_box.row(align=True)
+        trow.prop(settings, "pose_mirror_image", text="Mirror L/R")
+        trow.prop(settings, "pose_auto_ground", text="Auto-Ground")
+
+        arow = lib_box.row(align=True)
+        arow.scale_y = 1.25
+        arow.enabled = ort_ok and bp_ready and (not snap["running"]) and (entry is not None)
+        op_apply = arow.operator("mw.apply_library_image_pose", text="Apply Pose", icon="CHECKMARK")
+        op_apply.step_forward = False
+        op_step = arow.operator(
+            "mw.apply_library_image_pose",
+            text=f"Apply & +{settings.key_step_jump}f",
+            icon="NEXT_KEYFRAME",
+        )
+        op_step.step_forward = True
+
+        frow = lib_box.row(align=True)
+        frow.prop(settings, "custom_pose_library_dir", text="Custom Dir")
+
+        # 2. Custom Single Image-to-Pose (Any Photo or Screenshot)
+        img_box = layout.box()
+        img_box.label(text="Custom Image-to-Pose", icon="IMAGE_DATA")
         img_box.prop(settings, "pose_reference_image", text="")
-        img_box.prop(settings, "pose_mirror_image")
         img_row = img_box.row(align=True)
-        img_row.scale_y = 1.2
+        img_row.scale_y = 1.15
         img_row.enabled = ort_ok and bp_ready and (not snap["running"])
         img_row.operator("mw.generate_pose_image", text="Estimate 3D Pose from Image", icon="VIEW_CAMERA")
 
-        # 2. Frontier LLM Chat (Copy / Paste — Zero API Key!)
+        # 3. Frontier LLM Chat (Copy / Paste — Zero API Key!)
         clip_box = layout.box()
         clip_box.label(text="Frontier LLM Chat (Copy / Paste)", icon="COPYDOWN")
         row = clip_box.row(align=True)
@@ -214,9 +253,9 @@ class MW_PT_TextToPosePanel(Panel):
         opt_row.prop(settings, "pose_keep_root_anchor")
         opt_row.prop(settings, "pose_clamp_limits")
 
-        # 3. Offline Pose Library (Zero AI!)
+        # 4. Offline Parametric Pose Presets (Zero AI!)
         pre_box = layout.box()
-        pre_box.label(text="Offline Pose Library", icon="PRESET")
+        pre_box.label(text="Offline Parametric Presets", icon="PRESET")
         row = pre_box.row(align=True)
         row.prop(settings, "offline_pose_preset", text="")
         row.operator("mw.apply_offline_preset", text="Apply", icon="CHECKMARK")

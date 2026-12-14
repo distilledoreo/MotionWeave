@@ -521,6 +521,61 @@ def run_all_tests() -> None:
 
         bpy.data.objects.remove(cam_obj, do_unlink=True)
 
+        # 11a. Test Bundled Visual Pose Library + Thumbnail Previews + Custom Pose Folder + Apply & Step -> MotionBricks!
+        from motion_weave.pose_gallery import get_pose_enum_items, load_bundled_entries, resolve_selected_library_entry
+
+        bundled = load_bundled_entries(force_reload=True)
+        assert len(bundled) == 13, f"Expected 13 bundled studio poses, got {len(bundled)}"
+
+        bpy.ops.object.select_all(action="DESELECT")
+        sophia_obj.select_set(True)
+        bpy.context.view_layer.objects.active = sophia_obj
+        sophia_obj.animation_data_clear()
+        bpy.ops.mw.auto_detect_mapping()
+
+        settings.pose_library_category = "ALL"
+        all_items = get_pose_enum_items(settings, bpy.context)
+        assert len(all_items) == 13
+        from motion_weave import pose_gallery as _pg
+
+        assert _pg._PREVIEW_COLLECTION is not None and len(_pg._PREVIEW_COLLECTION) == 13
+        assert all(isinstance(it[3], int) and it[3] >= 0 for it in all_items)
+
+        # Category filtering
+        settings.pose_library_category = "COMBAT"
+        combat_items = get_pose_enum_items(settings, bpy.context)
+        assert len(combat_items) == 3, f"Expected 3 COMBAT poses, got {len(combat_items)}"
+
+        # Apply two bundled studio poses with step_forward=True -> MotionBricks in-betweens!
+        settings.key_step_jump = 30
+        bpy.context.scene.frame_set(1)
+        settings.pose_library_item = "combat_boxing_guard"
+        assert resolve_selected_library_entry(settings).pose_id == "combat_boxing_guard"
+        assert bpy.ops.mw.apply_library_image_pose(step_forward=True) == {"FINISHED"}
+        assert bpy.context.scene.frame_current == 31
+
+        settings.pose_library_item = "combat_punch_jab"
+        assert bpy.ops.mw.apply_library_image_pose(step_forward=False) == {"FINISHED"}
+        assert bpy.ops.mw.generate_inbetweens() == {"FINISHED"}
+        print("[PASS] Bundled Visual Pose Library -> Sophia Studio FK -> MotionBricks:", settings.last_status_message)
+
+        # Custom Pose Folder scanning
+        with tempfile.TemporaryDirectory() as custom_dir:
+            import shutil
+
+            shutil.copy(bundled[0].path, Path(custom_dir) / "my_custom_stance.jpg")
+            settings.custom_pose_library_dir = custom_dir
+            settings.pose_library_category = "CUSTOM"
+            assert bpy.ops.mw.refresh_pose_library() == {"FINISHED"}
+            custom_items = get_pose_enum_items(settings, bpy.context)
+            assert len(custom_items) == 1 and custom_items[0][1] == "My Custom Stance"
+            settings.pose_library_item = custom_items[0][0]
+            bpy.context.scene.frame_set(61)
+            assert bpy.ops.mw.apply_library_image_pose(step_forward=False) == {"FINISHED"}
+            settings.custom_pose_library_dir = ""
+            settings.pose_library_category = "ALL"
+        print("[PASS] Custom Pose Folder thumbnail gallery & BlazePose 3D application")
+
     # 11b. Test Quick Keyframing operators (Key Body Pose, Key & Step, Jump Prev/Next User Key, Delete Key, Reset Pose)
     bpy.ops.object.select_all(action="DESELECT")
     sophia_obj.select_set(True)

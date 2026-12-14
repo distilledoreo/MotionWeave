@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "license": "CC0-1.0 / MIT (Royalty-Free, Commercial-Use Friendly)",
+  "categories": [
+    {
+      "id": "ALL",
+      "name": "All Poses"
+    },
+    {
+      "id": "STANDING",
+      "name": "Standing"
+    },
+    {
+      "id": "LOCOMOTION",
+      "name": "Walk / Run / Jump"
+    },
+    {
+      "id": "COMBAT",
+      "name": "Action & Combat"
+    },
+    {
+      "id": "CROUCH_SIT",
+      "name": "Crouch & Sit"
+    },
+    {
+      "id": "CUSTOM",
+      "name": "Custom Folder"
+    }
+  ],
+  "poses": [
+    {
+      "id": "stand_relaxed",
+      "name": "Relaxed Stand",
+      "category": "STANDING",
+      "filename": "stand_relaxed.jpg",
+      "description": "Natural contrapposto standing pose with relaxed arms",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "stand_confident",
+      "name": "Hands on Hips",
+      "category": "STANDING",
+      "filename": "stand_confident.jpg",
+      "description": "Confident heroic stance with hands on hips",
+      "blazepose_confidence": 0.9999
+    },
+    {
+      "id": "stand_arms_crossed",
+      "name": "Arms Crossed",
+      "category": "STANDING",
+      "filename": "stand_arms_crossed.jpg",
+      "description": "Standing with arms folded across chest",
+      "blazepose_confidence": 0.9999
+    },
+    {
+      "id": "stand_thinking",
+      "name": "Thinking / Chin",
+      "category": "STANDING",
+      "filename": "stand_thinking.jpg",
+      "description": "Thoughtful pose with hand resting on chin",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "walk_stride",
+      "name": "Mid-Walk Stride",
+      "category": "LOCOMOTION",
+      "filename": "walk_stride.jpg",
+      "description": "Natural mid-stride walking contact pose",
+      "blazepose_confidence": 0.9999
+    },
+    {
+      "id": "run_sprint",
+      "name": "Dynamic Sprint",
+      "category": "LOCOMOTION",
+      "filename": "run_sprint.jpg",
+      "description": "High-energy forward sprint pose",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "sneak_tiptoe",
+      "name": "Stealth Sneak",
+      "category": "LOCOMOTION",
+      "filename": "sneak_tiptoe.jpg",
+      "description": "Low stealthy tiptoeing step forward",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "jump_airborne",
+      "name": "Mid-Air Leap",
+      "category": "LOCOMOTION",
+      "filename": "jump_airborne.jpg",
+      "description": "Airborne jump with raised arms and tucked knee",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "combat_boxing_guard",
+      "name": "Boxing Guard",
+      "category": "COMBAT",
+      "filename": "combat_boxing_guard.jpg",
+      "description": "Defensive boxing guard stance with raised fists",
+      "blazepose_confidence": 0.9999
+    },
+    {
+      "id": "combat_punch_jab",
+      "name": "Forward Punch",
+      "category": "COMBAT",
+      "filename": "combat_punch_jab.jpg",
+      "description": "Extended jab punch with rear guard hand",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "combat_superhero_landing",
+      "name": "Hero Landing",
+      "category": "COMBAT",
+      "filename": "combat_superhero_landing.jpg",
+      "description": "Three-point superhero crouch landing",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "crouch_stealth",
+      "name": "Stealth Crouch",
+      "category": "CROUCH_SIT",
+      "filename": "crouch_stealth.jpg",
+      "description": "Low stealth crouch ready to spring",
+      "blazepose_confidence": 1.0
+    },
+    {
+      "id": "sit_casual",
+      "name": "Seated Casual",
+      "category": "CROUCH_SIT",
+      "filename": "sit_casual.jpg",
+      "description": "Relaxed seated pose with hands resting on knees",
+      "blazepose_confidence": 1.0
+    }
+  ]
+}

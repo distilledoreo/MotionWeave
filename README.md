@@ -4,8 +4,8 @@
 
 1. **Local AI Motion In-Betweening** powered by **NVIDIA MotionBricks (SOMA)** on **ONNX Runtime** (~50 ms per transition on CPU — no GPU required).
 2. **One-Click Quick Keyframing** — key all mapped body bones in one click without touching facial/prop rigs, **Key & Step +Nf** to block poses fast, jump directly between user keys (`Prev` / `Next`), delete a key pose, or reset body pose cleanly.
-3. **Instant Offline 3D Image-to-Pose** powered by **MediaPipe BlazePose 3D ONNX** (**~5.6 MB, ~15–30 ms on CPU**, Apache 2.0) — pick any photo or reference image and estimate a full 3D pose directly onto your rig.
-4. **Copy/Paste LLM Pose Tools & Offline Pose Library** — one-click **Copy System Prompt**, **Copy Current Pose**, and **Paste Pose JSON** for ChatGPT, Claude, or Gemini web chat (zero API keys), plus 7 offline presets and **Mirror Pose (L/R)**.
+3. **Bundled Visual Pose Library + Instant Offline 3D Image-to-Pose** powered by **MediaPipe BlazePose 3D ONNX** (**~5.6 MB, ~15–30 ms on CPU**, Apache 2.0) — browse **13 royalty-free, commercial-use-friendly studio pose photos** (26 directional variations with **Mirror L/R**) right inside Blender's sidebar, point to your own **Custom Pose Folder**, or pick any single reference photo to pose your rig in one click.
+4. **Copy/Paste LLM Pose Tools & Offline Parametric Presets** — one-click **Copy System Prompt**, **Copy Current Pose**, and **Paste Pose JSON** for ChatGPT, Claude, or Gemini web chat (zero API keys), plus 7 offline parametric presets and **Mirror Pose (L/R)**.
 
 ---
 
@@ -17,8 +17,10 @@
 - **Non-destructive keyframe workflow:** Never overwrites your user key poses. AI frames are tagged distinctly (`GENERATED` in Blender 4.1+, `JITTER` green diamond in Blender 3.6–4.0) so **Clear Generated** removes only AI frames, and **Lock Frame** promotes any AI frame to a permanent user keyframe.
 - **Customizable timing & physics:** **Fit to Keyframes** (keeps exact beats and auto-chains long spans > 2s) or **AI Natural Pacing** (`AI_AUTO`), Token Range (`6–16`), Momentum Chaining vs. Static Start, Endpoint Lock curve (`Smoothstep` / `Linear` / `Smootherstep`), AI **Floor Contact Clamp**, and **Keyframe Step** (bake on 1s, 2s, etc.).
 
-### 2. Instant Local 3D Image-to-Pose (MediaPipe BlazePose 3D — 5.6 MB)
-- Uses `pose_estimation_mediapipe_2023mar.onnx` (~5.6 MB, Apache 2.0, SHA-256 verified) on the exact same `onnxruntime` CPU engine — **~15–30 ms per photo**, with automatic 2nd-pass tight person cropping for wide shots and an optional **Mirror Photo (L/R)** toggle.
+### 2. Visual Pose Library & Instant Local 3D Image-to-Pose (BlazePose 3D — 5.6 MB)
+- **Bundled Visual Pose Library (Royalty-Free, Commercial-Use Friendly):** Includes **13 uniform studio full-body reference photos** (`conf=1.000` on BlazePose 3D) organized across 4 categories (*Standing, Walk / Run / Jump, Action & Combat, Crouch & Sit*), browsable directly as visual thumbnails in Blender's N-Panel with **Apply Pose**, **Apply & +Nf**, **Mirror L/R** (26 directional poses), and **Auto-Ground** toggles.
+- **Custom Pose Folder:** Point `Custom Dir` to any local folder of `.jpg`/`.png`/`.webp` reference photos to browse and apply your own pose library in the same thumbnail gallery.
+- Uses `pose_estimation_mediapipe_2023mar.onnx` (~5.6 MB, Apache 2.0, SHA-256 verified) on the exact same `onnxruntime` CPU engine — **~15–30 ms per photo**, with automatic 2nd-pass tight person cropping for wide shots.
 - Solves all 33 metric 3D world landmarks into clean, twist-stable SOMA rotations (using elbow/knee 3D bend-plane alignment) and grounds the character's shoes directly onto `z = 0`.
 - Works directly on **SOMA, Sophia / Studio FK, Mixamo, Rigify, Auto-Rig Pro, VRM, Unreal Mannequin, and custom rigs**.
 
@@ -63,6 +65,7 @@
 | `motion_weave/soma_math.py` | Pure-NumPy quaternion/6D/SLERP math, FK, endpoint blending, floor-contact clamping |
 | `motion_weave/inference.py` | MotionBricks ONNX Runtime session manager, SOMA tensor encode/decode, single-shot & chained spans |
 | `motion_weave/blazepose_3d.py` | MediaPipe BlazePose 3D ONNX (~5.6 MB) inference, 2-pass auto-crop, 33-landmark 3D-to-SOMA solver |
+| `motion_weave/pose_gallery.py` & `pose_library/` | Bundled royalty-free studio pose reference photos, `manifest.json`, custom folder scanner & thumbnail previews |
 | `motion_weave/anatomical_pose.py` | Copyable LLM system prompt, anatomical JSON ↔ SOMA solver, auto-grounding, offline pose presets |
 | `motion_weave/rig_presets.py` | Built-in bone presets (SOMA, Mixamo, Rigify, Studio FK, Auto-Rig Pro, VRM, UE) & JSON export/import |
 | `motion_weave/retargeter.py` | Bidirectional rig calibration, smart IK/FK probing, constraint-aware solver, A-pose & height scaling |
@@ -89,5 +92,6 @@ python3 build_zip.py
 ## License
 
 - Extension source code: **MIT License** ([LICENSE](LICENSE)).
+- Bundled studio pose reference images (`motion_weave/pose_library/*.jpg`): **CC0-1.0 / MIT** — royalty-free and commercial-use friendly.
 - Downloadable NVIDIA MotionBricks SOMA ONNX weights: **NVIDIA Open Model Agreement**.
 - Optional downloadable MediaPipe BlazePose 3D ONNX model: **Apache 2.0 License** (OpenCV Zoo / Google MediaPipe).

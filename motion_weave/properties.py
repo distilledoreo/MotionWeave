@@ -15,6 +15,7 @@ from bpy.props import (
 from bpy.types import PropertyGroup
 
 from .anatomical_pose import OFFLINE_POSE_PRESETS
+from .pose_gallery import CATEGORY_ITEMS, get_pose_enum_items, refresh_previews
 from .rig_presets import build_mapping_for_preset, detect_rig_preset
 from .soma_constants import SOMA_JOINT_NAMES
 
@@ -72,6 +73,20 @@ def _on_preset_changed(self, context: bpy.types.Context) -> None:
     if obj is not None and obj.type == "ARMATURE":
         if self.rig_preset != "CUSTOM":
             sync_bone_mapping_collection(self, obj, force_preset=self.rig_preset)
+
+
+def _on_pose_library_filter_changed(self, context: bpy.types.Context) -> None:
+    items = get_pose_enum_items(self, context)
+    if items:
+        try:
+            self.pose_library_item = items[0][0]
+        except Exception:
+            pass
+
+
+def _on_custom_pose_dir_changed(self, context: bpy.types.Context) -> None:
+    refresh_previews()
+    _on_pose_library_filter_changed(self, context)
 
 
 class MW_BoneMappingItem(PropertyGroup):
@@ -268,7 +283,29 @@ class MW_SceneSettings(PropertyGroup):
         max=300,
     )
 
-    # --- Image-to-Pose, Copy/Paste Pose & Offline Pose Library ---
+    # --- Visual Pose Library, Image-to-Pose, Copy/Paste Pose & Offline Presets ---
+    pose_library_category: EnumProperty(
+        name="Category",
+        description="Filter the Visual Pose Library by pose category or custom folder",
+        items=CATEGORY_ITEMS,
+        default="ALL",
+        update=_on_pose_library_filter_changed,
+    )
+
+    pose_library_item: EnumProperty(
+        name="Pose Reference",
+        description="Royalty-free studio reference image (click to choose a pose for BlazePose 3D)",
+        items=get_pose_enum_items,
+    )
+
+    custom_pose_library_dir: StringProperty(
+        name="Custom Pose Folder",
+        description="Optional folder of your own .jpg/.png full-body reference photos to browse in the gallery",
+        default="",
+        subtype="DIR_PATH",
+        update=_on_custom_pose_dir_changed,
+    )
+
     pose_reference_image: StringProperty(
         name="Reference Image",
         description="Photo or screenshot for local BlazePose 3D Image-to-Pose (~15 ms on CPU)",
@@ -280,6 +317,12 @@ class MW_SceneSettings(PropertyGroup):
         name="Mirror Photo (L/R)",
         description="Flip left/right when posing from a mirrored selfie or flipped reference image",
         default=False,
+    )
+
+    pose_auto_ground: BoolProperty(
+        name="Auto-Ground Feet",
+        description="Automatically align lowest foot/toe to the floor (uncheck for airborne jumps or elevated seats)",
+        default=True,
     )
 
     pose_keep_root_anchor: BoolProperty(

@@ -19,7 +19,8 @@ from motion_weave.inference import (
     SomaPose,
     encode_soma_inputs,
 )
-from motion_weave.model_manager import resolve_model_path
+from motion_weave.model_manager import resolve_blazepose_model_path, resolve_model_path
+from motion_weave.pose_gallery import get_filtered_entries, load_bundled_entries
 from motion_weave.soma_constants import (
     SOMA_DEFAULT_HIP_HEIGHT,
     SOMA_NUM_JOINTS,
@@ -130,6 +131,30 @@ def test_real_onnx_inference() -> None:
     print(f"[PASS] test_long_span_chaining | 90 frames @ 24fps in {long_clip.inference_ms:.1f}ms ({long_clip.chosen_tokens} total tokens)")
 
 
+def test_bundled_pose_library() -> None:
+    entries = load_bundled_entries(force_reload=True)
+    assert len(entries) == 13, f"Expected 13 bundled studio poses, got {len(entries)}"
+    for cat in ("STANDING", "LOCOMOTION", "COMBAT", "CROUCH_SIT"):
+        cat_entries = get_filtered_entries(category=cat)
+        assert len(cat_entries) >= 2, f"Expected >=2 poses in {cat}, got {len(cat_entries)}"
+
+    bp_path = resolve_blazepose_model_path()
+    if bp_path is not None:
+        from motion_weave.blazepose_3d import GLOBAL_BLAZEPOSE_SESSION, load_image_rgb_float
+
+        for entry in entries:
+            assert entry.path.is_file(), f"Missing image: {entry.path}"
+            rgb = load_image_rgb_float(str(entry.path), max_side=512)
+            soma_pose, stats = GLOBAL_BLAZEPOSE_SESSION.estimate_pose(
+                model_path=bp_path, image_rgb=rgb, auto_crop_refine=True
+            )
+            assert np.isfinite(soma_pose.root_pos).all()
+            assert np.isfinite(soma_pose.global_rot_mats).all()
+            assert stats["confidence"] >= 0.95, f"Low BlazePose confidence on {entry.pose_id}: {stats['confidence']}"
+    print(f"[PASS] test_bundled_pose_library | {len(entries)} studio poses verified with BlazePose 3D")
+
+
 if __name__ == "__main__":
     test_math_roundtrips()
     test_real_onnx_inference()
+    test_bundled_pose_library()

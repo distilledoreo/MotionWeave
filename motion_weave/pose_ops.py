@@ -21,6 +21,7 @@ from .model_manager import (
     resolve_blazepose_model_path,
     start_blazepose_download_async,
 )
+from .pose_gallery import refresh_previews, resolve_selected_library_entry
 from .preferences import get_addon_prefs
 from .properties import get_active_mapping_dict
 from .retargeter import (
@@ -247,6 +248,143 @@ class MW_OT_DownloadBlazePose(Operator):
         return {"FINISHED"}
 
 
+def _apply_image_pose_to_current_frame(
+    context: bpy.types.Context,
+    arm_obj: bpy.types.Object,
+    img_path: str,
+    step_forward: bool = False,
+) -> tuple[int, dict]:
+    """Run BlazePose 3D on `img_path`, apply to `arm_obj` at current frame, and optionally step forward."""
+    scene = context.scene
+    settings = scene.motion_weave
+    prefs = get_addon_prefs(context)
+    cache_dir = prefs.custom_cache_dir if prefs else ""
+    exec_provider = prefs.execution_provider if prefs else "CPU"
+    num_threads = prefs.num_threads if prefs else 0
+
+    mapping = get_active_mapping_dict(settings, arm_obj)
+    if not mapping.get("Hips") or mapping["Hips"] not in arm_obj.data.bones:
+        raise ValueError("Hips bone is not mapped. Run Auto-Detect or map Hips first.")
+
+    ort_ok, ort_err = is_onnxruntime_available(cache_dir)
+    if not ort_ok:
+        raise RuntimeError(f"ONNX Runtime not installed ({ort_err}).")
+    bp_path = resolve_blazepose_model_path(cache_dir)
+    if bp_path is None:
+        raise RuntimeError("BlazePose 3D model not downloaded yet. Click 'Download BlazePose 3D (~5.6 MB)'.")
+
+    calib = calibrate_rig(
+        arm_obj,
+        mapping,
+        auto_apose_compensation=settings.auto_apose_compensation,
+        scale_height=settings.scale_height,
+    )
+    ensure_fk_mode(arm_obj, {b for b in mapping.values() if b})
+
+    frame = scene.frame_current
+    base_xz = (0.0, 0.0)
+    base_yaw_deg = 0.0
+    if settings.pose_keep_root_anchor:
+        cur_soma = extract_soma_pose_at_frame(context, calib, frame)
+        base_xz = (float(cur_soma.root_pos[0]), float(cur_soma.root_pos[2]))
+        wpos = fk_soma_world_positions(cur_soma.root_pos, cur_soma.global_rot_mats)
+        import math
+
+        base_yaw_deg = math.degrees(
+            heading_from_hip_positions(wpos[SOMA_RIGHT_LEG_INDEX], wpos[SOMA_LEFT_LEG_INDEX])
+        )
+
+    img_rgb = load_image_rgb_float(img_path, max_side=1024)
+    soma_pose, stats = GLOBAL_BLAZEPOSE_SESSION.estimate_pose(
+        model_path=bp_path,
+        image_rgb=img_rgb,
+        base_root_xz=base_xz,
+        base_facing_yaw_deg=base_yaw_deg,
+        mirror_lr=settings.pose_mirror_image,
+        auto_crop_refine=True,
+        provider_mode=exec_provider,
+        num_threads=num_threads,
+        custom_cache_dir=cache_dir,
+    )
+    apply_soma_clip_to_armature(
+        arm_obj=arm_obj,
+        calib=calib,
+        root_positions_soma=soma_pose.root_pos[None, :],
+        global_rot_mats_soma=soma_pose.global_rot_mats[None, :, :, :],
+        frames=[frame],
+        keyframe_type="KEYFRAME",
+        skip_endpoints=False,
+        frame_step=1,
+    )
+    if settings.pose_auto_ground:
+        _ground_rig_to_floor(arm_obj, calib, mapping, frame)
+
+    if step_forward:
+        next_frame = frame + int(settings.key_step_jump)
+        if next_frame > scene.frame_end:
+            scene.frame_end = next_frame
+        scene.frame_set(next_frame)
+    else:
+        scene.frame_set(frame)
+    return frame, stats
+
+
+class MW_OT_ApplyLibraryImagePose(Operator):
+    bl_idname = "mw.apply_library_image_pose"
+    bl_label = "Apply Library Pose"
+    bl_description = "Pose the active character from the selected Visual Pose Library photo using BlazePose 3D"
+    bl_options = {"REGISTER", "UNDO"}
+
+    step_forward: bpy.props.BoolProperty(
+        name="Step Forward",
+        description="Jump ahead by the Quick Keyframing step after keying this pose",
+        default=False,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Select an Armature object first.")
+            return {"CANCELLED"}
+
+        settings = context.scene.motion_weave
+        entry = resolve_selected_library_entry(settings)
+        if entry is None:
+            self.report({"ERROR"}, "No pose reference image selected.")
+            return {"CANCELLED"}
+
+        try:
+            keyed_frame, stats = _apply_image_pose_to_current_frame(
+                context,
+                arm_obj,
+                str(entry.path),
+                step_forward=self.step_forward,
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, f"Library Pose failed: {exc}")
+            return {"CANCELLED"}
+
+        suffix = f" -> frame {context.scene.frame_current}" if self.step_forward else ""
+        msg = (
+            f"Applied '{entry.name}' at frame {keyed_frame}{suffix} "
+            f"({stats['inference_ms']:.0f} ms, conf={stats['confidence']:.2f})."
+        )
+        settings.last_status_message = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class MW_OT_RefreshPoseLibrary(Operator):
+    bl_idname = "mw.refresh_pose_library"
+    bl_label = "Refresh Pose Library"
+    bl_description = "Reload thumbnails from the bundled library and custom pose folder"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        refresh_previews()
+        self.report({"INFO"}, "Refreshed Visual Pose Library thumbnails.")
+        return {"FINISHED"}
+
+
 class MW_OT_GeneratePoseFromImage(Operator):
     bl_idname = "mw.generate_pose_image"
     bl_label = "Estimate 3D Pose from Image"
@@ -259,82 +397,25 @@ class MW_OT_GeneratePoseFromImage(Operator):
             self.report({"ERROR"}, "Select an Armature object first.")
             return {"CANCELLED"}
 
-        scene = context.scene
-        settings = scene.motion_weave
-        prefs = get_addon_prefs(context)
-        cache_dir = prefs.custom_cache_dir if prefs else ""
-        exec_provider = prefs.execution_provider if prefs else "CPU"
-        num_threads = prefs.num_threads if prefs else 0
-
+        settings = context.scene.motion_weave
         img_path = bpy.path.abspath(settings.pose_reference_image).strip()
         if not img_path:
             self.report({"ERROR"}, "Select a Reference Image file first.")
             return {"CANCELLED"}
 
-        mapping = get_active_mapping_dict(settings, arm_obj)
-        if not mapping.get("Hips") or mapping["Hips"] not in arm_obj.data.bones:
-            self.report({"ERROR"}, "Hips bone is not mapped. Run Auto-Detect or map Hips first.")
-            return {"CANCELLED"}
-
         try:
-            ort_ok, ort_err = is_onnxruntime_available(cache_dir)
-            if not ort_ok:
-                raise RuntimeError(f"ONNX Runtime not installed ({ort_err}).")
-            bp_path = resolve_blazepose_model_path(cache_dir)
-            if bp_path is None:
-                raise RuntimeError("BlazePose 3D model not downloaded yet. Click 'Download BlazePose 3D (~5.6 MB)'.")
-
-            calib = calibrate_rig(
+            keyed_frame, stats = _apply_image_pose_to_current_frame(
+                context,
                 arm_obj,
-                mapping,
-                auto_apose_compensation=settings.auto_apose_compensation,
-                scale_height=settings.scale_height,
+                img_path,
+                step_forward=False,
             )
-            ensure_fk_mode(arm_obj, {b for b in mapping.values() if b})
-
-            frame = scene.frame_current
-            base_xz = (0.0, 0.0)
-            base_yaw_deg = 0.0
-            if settings.pose_keep_root_anchor:
-                cur_soma = extract_soma_pose_at_frame(context, calib, frame)
-                base_xz = (float(cur_soma.root_pos[0]), float(cur_soma.root_pos[2]))
-                wpos = fk_soma_world_positions(cur_soma.root_pos, cur_soma.global_rot_mats)
-                import math
-
-                base_yaw_deg = math.degrees(
-                    heading_from_hip_positions(wpos[SOMA_RIGHT_LEG_INDEX], wpos[SOMA_LEFT_LEG_INDEX])
-                )
-
-            img_rgb = load_image_rgb_float(img_path, max_side=1024)
-            soma_pose, stats = GLOBAL_BLAZEPOSE_SESSION.estimate_pose(
-                model_path=bp_path,
-                image_rgb=img_rgb,
-                base_root_xz=base_xz,
-                base_facing_yaw_deg=base_yaw_deg,
-                mirror_lr=settings.pose_mirror_image,
-                auto_crop_refine=True,
-                provider_mode=exec_provider,
-                num_threads=num_threads,
-                custom_cache_dir=cache_dir,
-            )
-            apply_soma_clip_to_armature(
-                arm_obj=arm_obj,
-                calib=calib,
-                root_positions_soma=soma_pose.root_pos[None, :],
-                global_rot_mats_soma=soma_pose.global_rot_mats[None, :, :, :],
-                frames=[frame],
-                keyframe_type="KEYFRAME",
-                skip_endpoints=False,
-                frame_step=1,
-            )
-            _ground_rig_to_floor(arm_obj, calib, mapping, frame)
-            scene.frame_set(frame)
         except Exception as exc:
             self.report({"ERROR"}, f"Image-to-Pose failed: {exc}")
             return {"CANCELLED"}
 
         msg = (
-            f"Posed from image at frame {scene.frame_current} "
+            f"Posed from image at frame {keyed_frame} "
             f"(BlazePose 3D: {stats['inference_ms']:.0f} ms, conf={stats['confidence']:.2f})."
         )
         settings.last_status_message = msg
@@ -412,6 +493,8 @@ class MW_OT_MirrorCurrentPose(Operator):
 
 CLASSES = (
     MW_OT_DownloadBlazePose,
+    MW_OT_ApplyLibraryImagePose,
+    MW_OT_RefreshPoseLibrary,
     MW_OT_CopySystemPrompt,
     MW_OT_CopyCurrentPosePrompt,
     MW_OT_ApplyPoseFromClipboard,
