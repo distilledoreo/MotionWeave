@@ -268,14 +268,14 @@ class MW_SceneSettings(PropertyGroup):
 
     pose_reference_image: StringProperty(
         name="Reference Image",
-        description="Optional photo, sketch, or screenshot for built-in LFM3-VL-2B Image-to-Pose",
+        description="Photo or screenshot for local BlazePose 3D Image-to-Pose (~15 ms on CPU)",
         default="",
         subtype="FILE_PATH",
     )
 
-    pose_enable_thinking: BoolProperty(
-        name="Deep Reasoning (<think>)",
-        description="Allow built-in LFM3-VL-2B to reason briefly before emitting JSON (slower, better on tricky poses)",
+    pose_mirror_image: BoolProperty(
+        name="Mirror Photo (L/R)",
+        description="Flip left/right when posing from a mirrored selfie or flipped reference image",
         default=False,
     )
 

@@ -14,35 +14,14 @@ from typing import Callable
 
 from .soma_constants import MODEL_VARIANTS
 
-# Official LiquidAI/LFM3-VL-2B-ONNX Q4 CPU bundle (~1.69 GB total: decoder_q4 + vision_encoder_q8 + tokenizer)
-LFM3_VLM_DIRNAME = "lfm3_vl_2b_q4"
-LFM3_VLM_FILES: tuple[dict[str, object], ...] = (
-    {
-        "filename": "tokenizer.json",
-        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B-ONNX/resolve/main/tokenizer.json",
-        "size_bytes": 17_900_000,
-    },
-    {
-        "filename": "vision_encoder_q8.onnx",
-        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B-ONNX/resolve/main/onnx/vision_encoder_q8.onnx",
-        "size_bytes": 127_000,
-    },
-    {
-        "filename": "vision_encoder_q8.onnx_data",
-        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B-ONNX/resolve/main/onnx/vision_encoder_q8.onnx_data",
-        "size_bytes": 196_200_000,
-    },
-    {
-        "filename": "decoder_q4.onnx",
-        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B-ONNX/resolve/main/onnx/decoder_q4.onnx",
-        "size_bytes": 360_000,
-    },
-    {
-        "filename": "decoder_q4.onnx_data",
-        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B-ONNX/resolve/main/onnx/decoder_q4.onnx_data",
-        "size_bytes": 1_488_600_000,
-    },
-)
+# Official OpenCV Zoo MediaPipe BlazePose 3D ONNX (~5.56 MB, Apache 2.0)
+BLAZEPOSE_INFO = {
+    "dirname": "blazepose_3d",
+    "filename": "pose_estimation_mediapipe_2023mar.onnx",
+    "url": "https://huggingface.co/opencv/pose_estimation_mediapipe/resolve/main/pose_estimation_mediapipe_2023mar.onnx",
+    "size_bytes": 5_560_000,
+    "sha256": "9d89c599319a18fb7d2e28451a883476164543182bafca5f09eb2cf767ed2f3f",
+}
 
 
 def default_cache_dir() -> Path:
@@ -86,23 +65,11 @@ def is_onnxruntime_available(custom_cache_dir: str = "") -> tuple[bool, str]:
         return False, str(exc)
 
 
-def is_tokenizers_available(custom_cache_dir: str = "") -> tuple[bool, str]:
-    """Check if HuggingFace `tokenizers` wheel is importable for the built-in LFM3 VLM."""
-    ensure_deps_on_sys_path(custom_cache_dir)
-    try:
-        import tokenizers
-
-        return True, getattr(tokenizers, "__version__", "unknown")
-    except Exception as exc:
-        return False, str(exc)
-
-
-def resolve_lfm3_vlm_dir(custom_cache_dir: str = "") -> Path | None:
-    """Return the LFM3-VL-2B ONNX directory if all required files are downloaded."""
-    vlm_dir = get_models_dir(custom_cache_dir) / LFM3_VLM_DIRNAME
-    required = ("tokenizer.json", "decoder_q4.onnx", "decoder_q4.onnx_data", "vision_encoder_q8.onnx", "vision_encoder_q8.onnx_data")
-    if all((vlm_dir / f).is_file() and (vlm_dir / f).stat().st_size > 10_000 for f in required):
-        return vlm_dir
+def resolve_blazepose_model_path(custom_cache_dir: str = "") -> Path | None:
+    """Return the local BlazePose 3D ONNX file path if downloaded."""
+    candidate = get_models_dir(custom_cache_dir) / BLAZEPOSE_INFO["dirname"] / BLAZEPOSE_INFO["filename"]
+    if candidate.is_file() and candidate.stat().st_size > 1_000_000:
+        return candidate
     return None
 
 
@@ -296,89 +263,73 @@ def start_model_download_async(
     return True
 
 
-def download_lfm3_vlm_sync(
+def download_blazepose_sync(
     custom_cache_dir: str = "",
+    verify_sha256: bool = True,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
-    """Download LiquidAI/LFM3-VL-2B-ONNX (Q4 decoder + Q8 vision encoder + tokenizer) + tokenizers wheel."""
-    # Ensure `tokenizers` wheel is installed alongside onnxruntime
-    tok_ok, _ = is_tokenizers_available(custom_cache_dir)
-    if not tok_ok:
-        if progress_cb:
-            progress_cb(0.02, "Installing tokenizers wheel (~3 MB)...")
-        deps_dir = get_deps_dir(custom_cache_dir)
-        deps_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(deps_dir), "tokenizers"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        ensure_deps_on_sys_path(custom_cache_dir)
+    """Download MediaPipe BlazePose 3D ONNX (~5.56 MB) with SHA-256 verification."""
+    bp_dir = get_models_dir(custom_cache_dir) / BLAZEPOSE_INFO["dirname"]
+    bp_dir.mkdir(parents=True, exist_ok=True)
+    dest = bp_dir / BLAZEPOSE_INFO["filename"]
+    tmp = bp_dir / (BLAZEPOSE_INFO["filename"] + ".part")
 
-    vlm_dir = get_models_dir(custom_cache_dir) / LFM3_VLM_DIRNAME
-    vlm_dir.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(BLAZEPOSE_INFO["url"], headers={"User-Agent": "MotionWeave-Blender/1.3"})
+    hasher = hashlib.sha256() if verify_sha256 else None
+    downloaded = 0
 
-    total_expected = sum(int(item["size_bytes"]) for item in LFM3_VLM_FILES)
-    completed_bytes = 0
-
-    for item in LFM3_VLM_FILES:
-        fname = str(item["filename"])
-        url = str(item["url"])
-        est_size = int(item["size_bytes"])
-        dest = vlm_dir / fname
-        if dest.is_file() and dest.stat().st_size > max(10_000, int(est_size * 0.85)):
-            completed_bytes += dest.stat().st_size
-            continue
-
-        tmp = vlm_dir / (fname + ".part")
-        req = urllib.request.Request(url, headers={"User-Agent": "MotionWeave-Blender/1.2"})
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                with tmp.open("wb") as out_f:
-                    while True:
-                        if cancel_check and cancel_check():
-                            raise RuntimeError("Download canceled by user.")
-                        chunk = resp.read(1024 * 512)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        completed_bytes += len(chunk)
-                        if progress_cb and total_expected > 0:
-                            frac = min(0.99, completed_bytes / total_expected)
-                            progress_cb(
-                                frac,
-                                f"Downloading LFM3-VL-2B ({fname}, {completed_bytes / 1e6:.0f} / {total_expected / 1e6:.0f} MB)...",
-                            )
-            shutil.move(str(tmp), str(dest))
-        except Exception:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-            raise
-
-    return vlm_dir
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            total = int(resp.headers.get("Content-Length") or BLAZEPOSE_INFO["size_bytes"])
+            with tmp.open("wb") as out_f:
+                while True:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("Download canceled by user.")
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb and total > 0:
+                        progress_cb(
+                            min(0.99, downloaded / total),
+                            f"Downloading BlazePose 3D ({downloaded / 1e6:.1f} / {total / 1e6:.1f} MB)...",
+                        )
+        if hasher is not None:
+            digest = hasher.hexdigest()
+            if digest != BLAZEPOSE_INFO["sha256"]:
+                raise RuntimeError(f"SHA-256 mismatch for BlazePose 3D ONNX: got {digest[:12]}...")
+        shutil.move(str(tmp), str(dest))
+        return dest
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
 
 
-def start_lfm3_vlm_download_async(
+def start_blazepose_download_async(
     custom_cache_dir: str = "",
     on_complete: Callable[[Path | None, str], None] | None = None,
 ) -> bool:
-    """Download LFM3-VL-2B ONNX bundle in a background daemon thread."""
-    if not TASK_STATE.start("download_lfm3", "Starting LFM3-VL-2B download (~1.69 GB)..."):
+    """Download BlazePose 3D ONNX (~5.6 MB) in a background daemon thread."""
+    if not TASK_STATE.start("download_blazepose", "Downloading BlazePose 3D (~5.6 MB)..."):
         return False
 
     def _worker() -> None:
         try:
-            path = download_lfm3_vlm_sync(
+            path = download_blazepose_sync(
                 custom_cache_dir=custom_cache_dir,
+                verify_sha256=True,
                 progress_cb=lambda p, msg: TASK_STATE.update(p, msg),
                 cancel_check=lambda: TASK_STATE.snapshot()["cancel_requested"],
             )
-            TASK_STATE.finish(message=f"Built-in LFM3-VL-2B ready in {path.name}!")
+            TASK_STATE.finish(message=f"BlazePose 3D ready ({path.name})!")
             if on_complete:
                 on_complete(path, "")
         except Exception as exc:
@@ -460,89 +411,73 @@ def start_onnxruntime_install_async(
     return True
 
 
-def download_lfm3_vlm_sync(
+def download_blazepose_sync(
     custom_cache_dir: str = "",
+    verify_sha256: bool = True,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
-    """Download LiquidAI/LFM3-VL-2B-ONNX (Q4 decoder + Q8 vision encoder + tokenizer) + tokenizers wheel."""
-    # Ensure `tokenizers` wheel is installed alongside onnxruntime
-    tok_ok, _ = is_tokenizers_available(custom_cache_dir)
-    if not tok_ok:
-        if progress_cb:
-            progress_cb(0.02, "Installing tokenizers wheel (~3 MB)...")
-        deps_dir = get_deps_dir(custom_cache_dir)
-        deps_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(deps_dir), "tokenizers"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        ensure_deps_on_sys_path(custom_cache_dir)
+    """Download MediaPipe BlazePose 3D ONNX (~5.56 MB) with SHA-256 verification."""
+    bp_dir = get_models_dir(custom_cache_dir) / BLAZEPOSE_INFO["dirname"]
+    bp_dir.mkdir(parents=True, exist_ok=True)
+    dest = bp_dir / BLAZEPOSE_INFO["filename"]
+    tmp = bp_dir / (BLAZEPOSE_INFO["filename"] + ".part")
 
-    vlm_dir = get_models_dir(custom_cache_dir) / LFM3_VLM_DIRNAME
-    vlm_dir.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(BLAZEPOSE_INFO["url"], headers={"User-Agent": "MotionWeave-Blender/1.3"})
+    hasher = hashlib.sha256() if verify_sha256 else None
+    downloaded = 0
 
-    total_expected = sum(int(item["size_bytes"]) for item in LFM3_VLM_FILES)
-    completed_bytes = 0
-
-    for item in LFM3_VLM_FILES:
-        fname = str(item["filename"])
-        url = str(item["url"])
-        est_size = int(item["size_bytes"])
-        dest = vlm_dir / fname
-        if dest.is_file() and dest.stat().st_size > max(10_000, int(est_size * 0.85)):
-            completed_bytes += dest.stat().st_size
-            continue
-
-        tmp = vlm_dir / (fname + ".part")
-        req = urllib.request.Request(url, headers={"User-Agent": "MotionWeave-Blender/1.2"})
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                with tmp.open("wb") as out_f:
-                    while True:
-                        if cancel_check and cancel_check():
-                            raise RuntimeError("Download canceled by user.")
-                        chunk = resp.read(1024 * 512)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        completed_bytes += len(chunk)
-                        if progress_cb and total_expected > 0:
-                            frac = min(0.99, completed_bytes / total_expected)
-                            progress_cb(
-                                frac,
-                                f"Downloading LFM3-VL-2B ({fname}, {completed_bytes / 1e6:.0f} / {total_expected / 1e6:.0f} MB)...",
-                            )
-            shutil.move(str(tmp), str(dest))
-        except Exception:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-            raise
-
-    return vlm_dir
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            total = int(resp.headers.get("Content-Length") or BLAZEPOSE_INFO["size_bytes"])
+            with tmp.open("wb") as out_f:
+                while True:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("Download canceled by user.")
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb and total > 0:
+                        progress_cb(
+                            min(0.99, downloaded / total),
+                            f"Downloading BlazePose 3D ({downloaded / 1e6:.1f} / {total / 1e6:.1f} MB)...",
+                        )
+        if hasher is not None:
+            digest = hasher.hexdigest()
+            if digest != BLAZEPOSE_INFO["sha256"]:
+                raise RuntimeError(f"SHA-256 mismatch for BlazePose 3D ONNX: got {digest[:12]}...")
+        shutil.move(str(tmp), str(dest))
+        return dest
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
 
 
-def start_lfm3_vlm_download_async(
+def start_blazepose_download_async(
     custom_cache_dir: str = "",
     on_complete: Callable[[Path | None, str], None] | None = None,
 ) -> bool:
-    """Download LFM3-VL-2B ONNX bundle in a background daemon thread."""
-    if not TASK_STATE.start("download_lfm3", "Starting LFM3-VL-2B download (~1.69 GB)..."):
+    """Download BlazePose 3D ONNX (~5.6 MB) in a background daemon thread."""
+    if not TASK_STATE.start("download_blazepose", "Downloading BlazePose 3D (~5.6 MB)..."):
         return False
 
     def _worker() -> None:
         try:
-            path = download_lfm3_vlm_sync(
+            path = download_blazepose_sync(
                 custom_cache_dir=custom_cache_dir,
+                verify_sha256=True,
                 progress_cb=lambda p, msg: TASK_STATE.update(p, msg),
                 cancel_check=lambda: TASK_STATE.snapshot()["cancel_requested"],
             )
-            TASK_STATE.finish(message=f"Built-in LFM3-VL-2B ready in {path.name}!")
+            TASK_STATE.finish(message=f"BlazePose 3D ready ({path.name})!")
             if on_complete:
                 on_complete(path, "")
         except Exception as exc:

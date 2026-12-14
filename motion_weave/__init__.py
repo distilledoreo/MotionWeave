@@ -5,10 +5,10 @@ from __future__ import annotations
 bl_info = {
     "name": "MotionWeave — AI Motion In-Betweening",
     "author": "MotionWeave Contributors",
-    "version": (1, 2, 1),
+    "version": (1, 3, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MotionWeave",
-    "description": "Free, customizable local AI motion in-betweening (MotionBricks) + built-in offline Text & Image-to-Pose (LFM3-VL-2B)",
+    "description": "Local AI motion in-betweening (MotionBricks), fast 3D Image-to-Pose (BlazePose 3D), and Frontier LLM Text-to-Pose",
     "category": "Animation",
 }
 
@@ -34,11 +34,11 @@ def unregister() -> None:
     if bpy is None:
         return
     from . import keyframe_ops, pose_ops, preferences, properties, ui
+    from .blazepose_3d import GLOBAL_BLAZEPOSE_SESSION
     from .inference import GLOBAL_SESSION
-    from .local_vlm import GLOBAL_VLM_SESSION
 
     GLOBAL_SESSION.unload()
-    GLOBAL_VLM_SESSION.unload()
+    GLOBAL_BLAZEPOSE_SESSION.unload()
     if hasattr(bpy.types.Scene, "motion_weave"):
         del bpy.types.Scene.motion_weave
     for cls in reversed((*preferences.CLASSES, *properties.CLASSES, *keyframe_ops.CLASSES, *pose_ops.CLASSES, *ui.CLASSES)):

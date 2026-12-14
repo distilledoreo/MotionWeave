@@ -6,12 +6,10 @@ import bpy
 from bpy.types import Panel, UIList
 
 from .keyframe_ops import get_user_keyframe_frames
-from .local_vlm import GLOBAL_VLM_SESSION
 from .model_manager import (
     TASK_STATE,
     is_onnxruntime_available,
-    is_tokenizers_available,
-    resolve_lfm3_vlm_dir,
+    resolve_blazepose_model_path,
     resolve_model_path,
 )
 from .preferences import get_addon_prefs
@@ -155,7 +153,7 @@ class MW_PT_MainPanel(Panel):
 
 
 class MW_PT_TextToPosePanel(Panel):
-    bl_label = "Text & Image-to-Pose"
+    bl_label = "Image-to-Pose & Text-to-Pose"
     bl_idname = "MW_PT_text_to_pose"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -166,54 +164,28 @@ class MW_PT_TextToPosePanel(Panel):
         settings = context.scene.motion_weave
         prefs = get_addon_prefs(context)
         cache_dir = prefs.custom_cache_dir if prefs else ""
-        backend = prefs.llm_provider if prefs else "BUILTIN_LFM3"
-        vlm_dir = resolve_lfm3_vlm_dir(cache_dir)
-        tok_ok, _ = is_tokenizers_available(cache_dir)
-        vlm_ready = (vlm_dir is not None) and tok_ok
+        backend = prefs.llm_provider if prefs else "GEMINI"
+        ort_ok, _ = is_onnxruntime_available(cache_dir)
+        bp_ready = resolve_blazepose_model_path(cache_dir) is not None
         snap = TASK_STATE.snapshot()
 
-        # 1. Built-In LFM3-VL-2B / Direct LLM Prompt
-        llm_box = layout.box()
-        header = llm_box.row(align=True)
-        if backend == "BUILTIN_LFM3":
-            header.label(text="Built-In LFM3-VL-2B (Offline)", icon="TEXT")
-            if GLOBAL_VLM_SESSION.is_loaded():
-                header.operator("mw.unload_vlm", text="", icon="TRASH")
-        else:
-            header.label(text=f"Direct LLM ({backend})", icon="TEXT")
-
-        if backend == "BUILTIN_LFM3" and not vlm_ready:
-            dl_row = llm_box.row(align=True)
-            dl_row.enabled = not snap["running"]
-            dl_row.operator("mw.download_lfm3_vlm", text="Download LFM3-VL-2B (~1.69 GB)", icon="IMPORT")
-
-        llm_box.prop(settings, "pose_prompt", text="")
-        row = llm_box.row(align=True)
-        row.enabled = (not snap["running"]) and (backend != "BUILTIN_LFM3" or vlm_ready)
-        op_new = row.operator("mw.generate_pose_text", text="Pose from Text", icon="POSE_HLT")
-        op_new.refine_current = False
-        op_ref = row.operator("mw.generate_pose_text", text="Refine Current", icon="MODIFIER")
-        op_ref.refine_current = True
-
-        # Image-to-Pose (Built-In LFM3-VL-2B Vision)
+        # 1. Local 3D Image-to-Pose (MediaPipe BlazePose 3D — 5.6 MB, ~15 ms CPU!)
         img_box = layout.box()
-        img_box.label(text="Image-to-Pose (LFM3-VL-2B Vision)", icon="IMAGE_DATA")
+        img_box.label(text="Image-to-Pose (BlazePose 3D, ~5.6 MB)", icon="IMAGE_DATA")
+        if not bp_ready:
+            dl_row = img_box.row(align=True)
+            dl_row.enabled = not snap["running"]
+            dl_row.operator("mw.download_blazepose", text="Download BlazePose 3D (~5.6 MB)", icon="IMPORT")
         img_box.prop(settings, "pose_reference_image", text="")
+        img_box.prop(settings, "pose_mirror_image")
         img_row = img_box.row(align=True)
-        img_row.enabled = (not snap["running"]) and vlm_ready
-        img_row.operator("mw.generate_pose_image", text="Estimate Pose from Image", icon="VIEW_CAMERA")
-        if not vlm_ready:
-            img_box.operator("mw.download_lfm3_vlm", text="Download LFM3-VL-2B (~1.69 GB)", icon="IMPORT")
+        img_row.scale_y = 1.2
+        img_row.enabled = ort_ok and bp_ready and (not snap["running"])
+        img_row.operator("mw.generate_pose_image", text="Estimate 3D Pose from Image", icon="VIEW_CAMERA")
 
-        opt_row = llm_box.row(align=True)
-        opt_row.prop(settings, "pose_keep_root_anchor")
-        opt_row.prop(settings, "pose_clamp_limits")
-        if backend == "BUILTIN_LFM3":
-            llm_box.prop(settings, "pose_enable_thinking")
-
-        # 2. Copy-Paste Workflow (works with ANY frontier web LLM chat, zero API key!)
+        # 2. Frontier LLM Chat (Copy / Paste — Best for Text-to-Pose, Zero API Key!)
         clip_box = layout.box()
-        clip_box.label(text="Any Frontier LLM Chat (Copy / Paste)", icon="COPYDOWN")
+        clip_box.label(text="Frontier LLM Chat (Copy / Paste)", icon="COPYDOWN")
         row = clip_box.row(align=True)
         row.operator("mw.copy_system_prompt", text="Copy System Prompt", icon="COPYDOWN")
         row.operator("mw.copy_current_pose_prompt", text="Copy Current Pose", icon="EXPORT")
@@ -221,7 +193,20 @@ class MW_PT_TextToPosePanel(Panel):
         paste_row.scale_y = 1.15
         paste_row.operator("mw.apply_pose_clipboard", text="Paste Pose JSON at Current Frame", icon="PASTEDOWN")
 
-        # 3. Offline Pose Library (Zero AI!)
+        # 3. Direct LLM API / Ollama (Optional)
+        llm_box = layout.box()
+        llm_box.label(text=f"Direct Text-to-Pose API ({backend})", icon="TEXT")
+        llm_box.prop(settings, "pose_prompt", text="")
+        row = llm_box.row(align=True)
+        op_new = row.operator("mw.generate_pose_text", text="Pose from Text", icon="POSE_HLT")
+        op_new.refine_current = False
+        op_ref = row.operator("mw.generate_pose_text", text="Refine Current", icon="MODIFIER")
+        op_ref.refine_current = True
+        opt_row = llm_box.row(align=True)
+        opt_row.prop(settings, "pose_keep_root_anchor")
+        opt_row.prop(settings, "pose_clamp_limits")
+
+        # 4. Offline Pose Library (Zero AI!)
         pre_box = layout.box()
         pre_box.label(text="Offline Pose Library", icon="PRESET")
         row = pre_box.row(align=True)

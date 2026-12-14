@@ -456,46 +456,70 @@ def run_all_tests() -> None:
     assert res == {"FINISHED"}
     print("[PASS] Text-to-Pose Clipboard JSON + Offline Preset + Mirror + MotionBricks In-Betweening:", settings.last_status_message)
 
-    # 11. Test Built-In LFM3-VL-2B ONNX: real Text-to-Pose + Image-to-Pose + MotionBricks In-Betweening!
-    from motion_weave.model_manager import resolve_lfm3_vlm_dir
+    # 11. Test Local BlazePose 3D (~5.6 MB) Image-to-Pose on REAL rendered Blender pose images -> SOMA & Sophia -> MotionBricks!
+    from motion_weave.model_manager import resolve_blazepose_model_path
 
-    if resolve_lfm3_vlm_dir() is not None:
-        soma_obj.animation_data_clear()
-        bpy.context.scene.frame_set(1)
-        settings.pose_prompt = "Standing tall victory celebration with both arms raised straight overhead"
-        settings.pose_enable_thinking = False
-        res = bpy.ops.mw.generate_pose_text(refine_current=False)
-        assert res == {"FINISHED"}, "Built-in LFM3 Text-to-Pose failed!"
-        print("[PASS] Built-In LFM3-VL-2B Text-to-Pose:", settings.last_status_message)
+    if resolve_blazepose_model_path() is not None:
+        # Render two real pose images (Wave + Low Crouch) of SOMA mannequin with Blender Workbench
+        cam_data = bpy.data.cameras.new("TestCam")
+        cam_obj = bpy.data.objects.new("TestCam", cam_data)
+        bpy.context.collection.objects.link(cam_obj)
+        cam_obj.location = (0.0, -3.2, 0.95)
+        cam_obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+        bpy.context.scene.camera = cam_obj
+        bpy.context.scene.render.engine = "BLENDER_WORKBENCH"
+        bpy.context.scene.render.resolution_x = 320
+        bpy.context.scene.render.resolution_y = 320
 
-        # Save a temporary PNG using Blender's native image API and test Image-to-Pose!
         with tempfile.TemporaryDirectory() as tmpdir:
-            img_path = Path(tmpdir) / "ref_pose.png"
-            bimg = bpy.data.images.new("TempRef", width=160, height=160, alpha=False)
-            # Fill simple gradient + silhouette
-            pix = np.ones((160, 160, 4), dtype=np.float32) * 0.9
-            pix[30:130, 72:88, :3] = 0.15
-            bimg.pixels.foreach_set(pix.ravel())
-            bimg.filepath_raw = str(img_path)
-            bimg.file_format = "PNG"
-            bimg.save()
-            bpy.data.images.remove(bimg)
+            img_wave = Path(tmpdir) / "wave.png"
+            img_crouch = Path(tmpdir) / "crouch.png"
 
-            bpy.context.scene.frame_set(35)
-            settings.pose_reference_image = str(img_path)
-            settings.pose_prompt = "Crouching 1 meter forward"
-            res = bpy.ops.mw.generate_pose_image()
-            assert res == {"FINISHED"}, "Built-in LFM3 Image-to-Pose failed!"
-            print("[PASS] Built-In LFM3-VL-2B Image-to-Pose:", settings.last_status_message)
+            # Render Wave pose centered at origin
+            bpy.ops.object.select_all(action="DESELECT")
+            soma_obj.select_set(True)
+            bpy.context.view_layer.objects.active = soma_obj
+            soma_obj.animation_data_clear()
+            for pb in soma_obj.pose.bones:
+                pb.location = (0.0, 0.0, 0.0)
+                pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            settings.pose_keep_root_anchor = False
+            bpy.context.scene.frame_set(1)
+            settings.offline_pose_preset = "WAVE_GREETING"
+            bpy.ops.mw.apply_offline_preset()
+            bpy.context.scene.render.filepath = str(img_wave)
+            bpy.ops.render.render(write_still=True)
 
-        # In-between between the two LFM3-generated keyposes using MotionBricks!
-        res = bpy.ops.mw.generate_inbetweens()
-        assert res == {"FINISHED"}
-        print("[PASS] End-to-End LFM3-VL-2B -> MotionBricks pipeline:", settings.last_status_message)
+            # Render Athletic Ready pose centered at origin
+            settings.offline_pose_preset = "ATHLETIC_READY"
+            bpy.ops.mw.apply_offline_preset()
+            bpy.context.scene.render.filepath = str(img_crouch)
+            bpy.ops.render.render(write_still=True)
+            settings.pose_keep_root_anchor = True
 
-        # Verify Unload VLM releases RAM cleanly
-        res = bpy.ops.mw.unload_vlm()
-        assert res == {"FINISHED"}
+            # Now clear Sophia's animation and pose her ENTIRELY from the two rendered images via BlazePose 3D!
+            bpy.ops.object.select_all(action="DESELECT")
+            sophia_obj.select_set(True)
+            bpy.context.view_layer.objects.active = sophia_obj
+            sophia_obj.animation_data_clear()
+            bpy.ops.mw.auto_detect_mapping()
+
+            bpy.context.scene.frame_set(1)
+            settings.pose_reference_image = str(img_wave)
+            settings.pose_mirror_image = False
+            assert bpy.ops.mw.generate_pose_image() == {"FINISHED"}
+            print("[PASS] BlazePose 3D Image-to-Pose (Wave -> Sophia):", settings.last_status_message)
+
+            bpy.context.scene.frame_set(30)
+            settings.pose_reference_image = str(img_crouch)
+            assert bpy.ops.mw.generate_pose_image() == {"FINISHED"}
+            print("[PASS] BlazePose 3D Image-to-Pose (Ready -> Sophia):", settings.last_status_message)
+
+            # Generate MotionBricks AI In-Betweens directly between the two Image-to-Pose keyframes on Sophia!
+            assert bpy.ops.mw.generate_inbetweens() == {"FINISHED"}
+            print("[PASS] End-to-End BlazePose 3D -> Sophia Studio FK -> MotionBricks:", settings.last_status_message)
+
+        bpy.data.objects.remove(cam_obj, do_unlink=True)
 
     # 12. Test Bone Mapping JSON Export / Import
     with tempfile.TemporaryDirectory() as tmpdir:
