@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import bpy
-from bpy.props import EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import EnumProperty, IntProperty, StringProperty
 from bpy.types import AddonPreferences
-
-from .llm_client import PROVIDER_DEFAULTS
 
 from .model_manager import (
     TASK_STATE,
@@ -84,45 +82,6 @@ class MW_AddonPreferences(AddonPreferences):
         subtype="FILE_PATH",
     )
 
-    # --- Optional External LLM API Settings for Text-to-Pose ---
-    llm_provider: EnumProperty(
-        name="Text-to-Pose API",
-        description="Optional API or local server for direct 'Pose from Text' (Copy/Paste works with any web LLM without an API key)",
-        items=[
-            ("GEMINI", "Google Gemini API (Recommended)", "Google Gemini frontier models (e.g. gemini-2.5-pro, gemini-2.5-flash)"),
-            ("ANTHROPIC", "Anthropic Claude API", "Anthropic Claude models (e.g. claude-sonnet-4-5)"),
-            ("OPENAI_COMPAT", "OpenAI / OpenRouter / Local Ollama", "Works with OpenAI, OpenRouter, Ollama, LM Studio, etc."),
-        ],
-        default="GEMINI",
-    )
-
-    llm_base_url: StringProperty(
-        name="Endpoint URL",
-        description="Leave blank for provider default (Ollama: http://localhost:11434/v1, OpenAI: https://api.openai.com/v1)",
-        default="",
-    )
-
-    llm_model: StringProperty(
-        name="Model Name",
-        description="Leave blank for provider default (e.g. qwen2.5:7b, gpt-4o, gemini-2.5-pro, claude-sonnet-4-5)",
-        default="",
-    )
-
-    llm_api_key: StringProperty(
-        name="API Key",
-        description="API key for cloud providers (leave blank for local Ollama / LM Studio)",
-        default="",
-        subtype="PASSWORD",
-    )
-
-    llm_temperature: FloatProperty(
-        name="Temperature",
-        description="Lower values (0.1-0.3) give more accurate, anatomically consistent poses",
-        default=0.2,
-        min=0.0,
-        max=1.5,
-    )
-
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
 
@@ -177,19 +136,6 @@ class MW_AddonPreferences(AddonPreferences):
         cfg.prop(self, "custom_model_path")
         cfg.prop(self, "custom_cache_dir")
         cfg.label(text=f"Default cache: {default_cache_dir()}", icon="FILE_FOLDER")
-
-        # 3. Optional External LLM API Settings for Text-to-Pose
-        llm_box = layout.box()
-        llm_box.label(text="Text-to-Pose LLM API (Optional — Copy/Paste Works Without API)", icon="TEXT")
-        llm_box.prop(self, "llm_provider")
-        defaults = PROVIDER_DEFAULTS.get(self.llm_provider, PROVIDER_DEFAULTS["OPENAI_COMPAT"])
-        llm_box.prop(self, "llm_base_url")
-        llm_box.prop(self, "llm_model")
-        llm_box.label(text=f"Defaults: {defaults['base_url']} | {defaults['model']}", icon="INFO")
-        llm_box.prop(self, "llm_api_key")
-        llm_box.prop(self, "llm_temperature")
-        row = llm_box.row(align=True)
-        row.operator("mw.copy_system_prompt", text="Copy System Prompt to Clipboard", icon="COPYDOWN")
 
 
 CLASSES = (MW_AddonPreferences,)

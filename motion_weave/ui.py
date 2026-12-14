@@ -102,7 +102,26 @@ class MW_PT_MainPanel(Panel):
             icon="KEY_HLT",
         )
 
-        # --- Primary Action Buttons ---
+        # --- Quick Keyframing (One-Click Blocking) ---
+        kf_box = layout.box()
+        kf_box.label(text=f"Quick Keyframing (Frame {scene.frame_current})", icon="KEYFRAME_HLT")
+        krow = kf_box.row(align=True)
+        krow.scale_y = 1.25
+        op_k = krow.operator("mw.key_body_pose", text="Key Body Pose", icon="KEY_HLT")
+        op_k.step_forward = False
+        op_ks = krow.operator("mw.key_body_pose", text=f"Key & +{settings.key_step_jump}f", icon="NEXT_KEYFRAME")
+        op_ks.step_forward = True
+
+        srow = kf_box.row(align=True)
+        srow.prop(settings, "key_step_jump", text="Step")
+        op_prev = srow.operator("mw.jump_user_key", text="", icon="PREV_KEYFRAME")
+        op_prev.direction = -1
+        op_next = srow.operator("mw.jump_user_key", text="", icon="NEXT_KEYFRAME")
+        op_next.direction = 1
+        srow.operator("mw.delete_user_key", text="", icon="X")
+        srow.operator("mw.reset_body_pose", text="", icon="LOOP_BACK")
+
+        # --- Primary AI In-Betweening Buttons ---
         col = layout.column(align=True)
         big_row = col.row(align=True)
         big_row.scale_y = 1.5
@@ -153,7 +172,7 @@ class MW_PT_MainPanel(Panel):
 
 
 class MW_PT_TextToPosePanel(Panel):
-    bl_label = "Image-to-Pose & Text-to-Pose"
+    bl_label = "Image-to-Pose & Pose Tools"
     bl_idname = "MW_PT_text_to_pose"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -164,7 +183,6 @@ class MW_PT_TextToPosePanel(Panel):
         settings = context.scene.motion_weave
         prefs = get_addon_prefs(context)
         cache_dir = prefs.custom_cache_dir if prefs else ""
-        backend = prefs.llm_provider if prefs else "GEMINI"
         ort_ok, _ = is_onnxruntime_available(cache_dir)
         bp_ready = resolve_blazepose_model_path(cache_dir) is not None
         snap = TASK_STATE.snapshot()
@@ -183,7 +201,7 @@ class MW_PT_TextToPosePanel(Panel):
         img_row.enabled = ort_ok and bp_ready and (not snap["running"])
         img_row.operator("mw.generate_pose_image", text="Estimate 3D Pose from Image", icon="VIEW_CAMERA")
 
-        # 2. Frontier LLM Chat (Copy / Paste — Best for Text-to-Pose, Zero API Key!)
+        # 2. Frontier LLM Chat (Copy / Paste — Zero API Key!)
         clip_box = layout.box()
         clip_box.label(text="Frontier LLM Chat (Copy / Paste)", icon="COPYDOWN")
         row = clip_box.row(align=True)
@@ -192,21 +210,11 @@ class MW_PT_TextToPosePanel(Panel):
         paste_row = clip_box.row(align=True)
         paste_row.scale_y = 1.15
         paste_row.operator("mw.apply_pose_clipboard", text="Paste Pose JSON at Current Frame", icon="PASTEDOWN")
-
-        # 3. Direct LLM API / Ollama (Optional)
-        llm_box = layout.box()
-        llm_box.label(text=f"Direct Text-to-Pose API ({backend})", icon="TEXT")
-        llm_box.prop(settings, "pose_prompt", text="")
-        row = llm_box.row(align=True)
-        op_new = row.operator("mw.generate_pose_text", text="Pose from Text", icon="POSE_HLT")
-        op_new.refine_current = False
-        op_ref = row.operator("mw.generate_pose_text", text="Refine Current", icon="MODIFIER")
-        op_ref.refine_current = True
-        opt_row = llm_box.row(align=True)
+        opt_row = clip_box.row(align=True)
         opt_row.prop(settings, "pose_keep_root_anchor")
         opt_row.prop(settings, "pose_clamp_limits")
 
-        # 4. Offline Pose Library (Zero AI!)
+        # 3. Offline Pose Library (Zero AI!)
         pre_box = layout.box()
         pre_box.label(text="Offline Pose Library", icon="PRESET")
         row = pre_box.row(align=True)

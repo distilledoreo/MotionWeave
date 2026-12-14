@@ -521,6 +521,37 @@ def run_all_tests() -> None:
 
         bpy.data.objects.remove(cam_obj, do_unlink=True)
 
+    # 11b. Test Quick Keyframing operators (Key Body Pose, Key & Step, Jump Prev/Next User Key, Delete Key, Reset Pose)
+    bpy.ops.object.select_all(action="DESELECT")
+    sophia_obj.select_set(True)
+    bpy.context.view_layer.objects.active = sophia_obj
+    sophia_obj.animation_data_clear()
+    bpy.ops.mw.auto_detect_mapping()
+
+    settings.key_step_jump = 25
+    bpy.context.scene.frame_set(1)
+    assert bpy.ops.mw.reset_body_pose() == {"FINISHED"}
+    assert bpy.ops.mw.key_body_pose(step_forward=True) == {"FINISHED"}
+    assert bpy.context.scene.frame_current == 26, f"Expected frame 26 after Key & +25f, got {bpy.context.scene.frame_current}"
+
+    assert bpy.ops.mw.key_body_pose(step_forward=True) == {"FINISHED"}
+    assert bpy.context.scene.frame_current == 51
+    assert bpy.ops.mw.key_body_pose(step_forward=False) == {"FINISHED"}
+
+    # Jump prev/next between user keys
+    assert bpy.ops.mw.jump_user_key(direction=-1) == {"FINISHED"}
+    assert bpy.context.scene.frame_current == 26
+    assert bpy.ops.mw.jump_user_key(direction=-1) == {"FINISHED"}
+    assert bpy.context.scene.frame_current == 1
+    assert bpy.ops.mw.jump_user_key(direction=1) == {"FINISHED"}
+    assert bpy.context.scene.frame_current == 26
+
+    # Delete user key at frame 26
+    assert bpy.ops.mw.delete_user_key() == {"FINISHED"}
+    remaining_s = get_user_keyframe_frames(sophia_obj, {b for b in mp_s.values() if b})
+    assert remaining_s == [1, 51], f"Expected [1, 51] after deleting key 26, got {remaining_s}"
+    print("[PASS] Quick Keyframing (Key Body Pose, Key & Step, Prev/Next Jump, Delete Key, Reset Pose)")
+
     # 12. Test Bone Mapping JSON Export / Import
     with tempfile.TemporaryDirectory() as tmpdir:
         jpath = Path(tmpdir) / "custom_map.json"

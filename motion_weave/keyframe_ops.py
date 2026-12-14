@@ -504,6 +504,176 @@ class MW_OT_ClearGenerated(Operator):
         return {"FINISHED"}
 
 
+class MW_OT_KeyBodyPose(Operator):
+    bl_idname = "mw.key_body_pose"
+    bl_label = "Key Body Pose"
+    bl_description = "Insert a user keyframe on all mapped body bones at the current frame (leaves face/prop bones untouched)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    step_forward: bpy.props.BoolProperty(
+        name="Step Forward",
+        description="Jump the playhead forward by the configured step after keyframing",
+        default=False,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Select an Armature object first.")
+            return {"CANCELLED"}
+
+        scene = context.scene
+        settings = scene.motion_weave
+        mapping = get_active_mapping_dict(settings, arm_obj)
+        mapped_bones = {b for b in mapping.values() if b and b in arm_obj.pose.bones}
+        if not mapped_bones:
+            self.report({"ERROR"}, "No mapped body bones found. Click Auto-Detect in Bone Mapping.")
+            return {"CANCELLED"}
+
+        if arm_obj.animation_data is None:
+            arm_obj.animation_data_create()
+        if arm_obj.animation_data.action is None:
+            arm_obj.animation_data.action = bpy.data.actions.new(f"{arm_obj.name}_Action")
+
+        frame = scene.frame_current
+        hips_name = mapping.get("Hips", "")
+
+        for bname in mapped_bones:
+            pb = arm_obj.pose.bones[bname]
+            if pb.rotation_mode == "QUATERNION":
+                pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+            elif pb.rotation_mode == "AXIS_ANGLE":
+                pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+            else:
+                pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+            if bname == hips_name:
+                pb.keyframe_insert(data_path="location", frame=frame)
+
+        # Ensure all inserted points at this frame are marked as permanent user 'KEYFRAME'
+        action = arm_obj.animation_data.action
+        for fc in action.fcurves:
+            if not fc.data_path.startswith('pose.bones["'):
+                continue
+            bname = fc.data_path.split('"', 2)[1]
+            if bname not in mapped_bones:
+                continue
+            for kp in fc.keyframe_points:
+                if abs(kp.co.x - frame) < 0.01:
+                    kp.type = "KEYFRAME"
+
+        if self.step_forward:
+            next_frame = frame + max(1, int(settings.key_step_jump))
+            scene.frame_set(next_frame)
+            if next_frame > scene.frame_end:
+                scene.frame_end = next_frame
+            msg = f"Keyed {len(mapped_bones)} body bones at frame {frame} -> jumped to {next_frame}."
+        else:
+            msg = f"Keyed {len(mapped_bones)} body bones at frame {frame}."
+
+        settings.last_status_message = msg
+        self.report({"INFO"}, msg)
+        _redraw_ui()
+        return {"FINISHED"}
+
+
+class MW_OT_JumpUserKey(Operator):
+    bl_idname = "mw.jump_user_key"
+    bl_label = "Jump User Key"
+    bl_description = "Jump directly to the previous or next user key pose (skips AI-generated frames)"
+
+    direction: bpy.props.IntProperty(default=1)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Select an Armature object first.")
+            return {"CANCELLED"}
+        scene = context.scene
+        settings = scene.motion_weave
+        mapping = get_active_mapping_dict(settings, arm_obj)
+        mapped_bones = {b for b in mapping.values() if b and b in arm_obj.data.bones}
+        user_frames = get_user_keyframe_frames(arm_obj, mapped_bones)
+        if not user_frames:
+            self.report({"INFO"}, "No user key poses found yet.")
+            return {"CANCELLED"}
+
+        cur = scene.frame_current
+        if self.direction < 0:
+            earlier = [f for f in user_frames if f < cur]
+            target = earlier[-1] if earlier else user_frames[0]
+        else:
+            later = [f for f in user_frames if f > cur]
+            target = later[0] if later else user_frames[-1]
+
+        scene.frame_set(target)
+        _redraw_ui()
+        return {"FINISHED"}
+
+
+class MW_OT_DeleteUserKey(Operator):
+    bl_idname = "mw.delete_user_key"
+    bl_label = "Delete Key at Frame"
+    bl_description = "Delete all mapped body-bone keyframes at the current frame"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE" or arm_obj.animation_data is None or arm_obj.animation_data.action is None:
+            self.report({"ERROR"}, "Select an animated Armature first.")
+            return {"CANCELLED"}
+
+        scene = context.scene
+        settings = scene.motion_weave
+        mapping = get_active_mapping_dict(settings, arm_obj)
+        mapped_bones = {b for b in mapping.values() if b and b in arm_obj.data.bones}
+        frame = scene.frame_current
+        removed = 0
+        for fc in arm_obj.animation_data.action.fcurves:
+            if not fc.data_path.startswith('pose.bones["'):
+                continue
+            bname = fc.data_path.split('"', 2)[1]
+            if mapped_bones and bname not in mapped_bones:
+                continue
+            for idx in range(len(fc.keyframe_points) - 1, -1, -1):
+                kp = fc.keyframe_points[idx]
+                if abs(kp.co.x - frame) < 0.01:
+                    fc.keyframe_points.remove(kp, fast=True)
+                    removed += 1
+            fc.update()
+
+        msg = f"Deleted {removed} keyframe point(s) at frame {frame}."
+        settings.last_status_message = msg
+        self.report({"INFO"}, msg)
+        _redraw_ui()
+        return {"FINISHED"}
+
+
+class MW_OT_ResetBodyPose(Operator):
+    bl_idname = "mw.reset_body_pose"
+    bl_label = "Reset Body Pose"
+    bl_description = "Reset all mapped body bones to their rest pose (leaves facial/prop bones untouched)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        arm_obj = context.active_object
+        if arm_obj is None or arm_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Select an Armature object first.")
+            return {"CANCELLED"}
+
+        settings = context.scene.motion_weave
+        mapping = get_active_mapping_dict(settings, arm_obj)
+        mapped_bones = {b for b in mapping.values() if b and b in arm_obj.pose.bones}
+        for bname in mapped_bones:
+            pb = arm_obj.pose.bones[bname]
+            pb.location = (0.0, 0.0, 0.0)
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pb.rotation_euler = (0.0, 0.0, 0.0)
+            pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        bpy.context.view_layer.update()
+        self.report({"INFO"}, f"Reset {len(mapped_bones)} mapped body bones to rest pose.")
+        return {"FINISHED"}
+
+
 class MW_OT_PromoteFrameToUserKey(Operator):
     bl_idname = "mw.promote_frame_to_user"
     bl_label = "Lock Current Frame as Key"
@@ -621,6 +791,10 @@ CLASSES = (
     MW_OT_SwitchRigifyToFK,
     MW_OT_GenerateInbetweens,
     MW_OT_ClearGenerated,
+    MW_OT_KeyBodyPose,
+    MW_OT_JumpUserKey,
+    MW_OT_DeleteUserKey,
+    MW_OT_ResetBodyPose,
     MW_OT_PromoteFrameToUserKey,
     MW_OT_RetargetAnimation,
 )

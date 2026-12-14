@@ -259,13 +259,16 @@ class MW_SceneSettings(PropertyGroup):
     detected_rig_label: StringProperty(default="")
     mapped_armature_name: StringProperty(default="")
 
-    # --- Text-to-Pose, Image-to-Pose & Offline Pose Library ---
-    pose_prompt: StringProperty(
-        name="Pose Prompt",
-        description="Describe a pose (or refinement), e.g. 'low stealth crouch, arms out for balance, looking left'",
-        default="",
+    # --- Quick Keyframing Controls ---
+    key_step_jump: IntProperty(
+        name="Step",
+        description="Frames to jump forward when clicking 'Key & Step'",
+        default=30,
+        min=1,
+        max=300,
     )
 
+    # --- Image-to-Pose, Copy/Paste Pose & Offline Pose Library ---
     pose_reference_image: StringProperty(
         name="Reference Image",
         description="Photo or screenshot for local BlazePose 3D Image-to-Pose (~15 ms on CPU)",

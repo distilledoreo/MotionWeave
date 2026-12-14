@@ -5,10 +5,10 @@ from __future__ import annotations
 bl_info = {
     "name": "MotionWeave — AI Motion In-Betweening",
     "author": "MotionWeave Contributors",
-    "version": (1, 3, 0),
+    "version": (1, 4, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MotionWeave",
-    "description": "Local AI motion in-betweening (MotionBricks), fast 3D Image-to-Pose (BlazePose 3D), and Frontier LLM Text-to-Pose",
+    "description": "Local AI motion in-betweening (MotionBricks), quick body keyframing, BlazePose 3D Image-to-Pose, and LLM Copy/Paste posing",
     "category": "Animation",
 }
 

@@ -16,7 +16,6 @@ from .anatomical_pose import (
     soma_pose_to_anatomical,
 )
 from .blazepose_3d import GLOBAL_BLAZEPOSE_SESSION, load_image_rgb_float
-from .llm_client import build_user_prompt, request_pose_from_llm
 from .model_manager import (
     is_onnxruntime_available,
     resolve_blazepose_model_path,
@@ -178,11 +177,7 @@ class MW_OT_CopyCurrentPosePrompt(Operator):
         )
         cur_soma = extract_soma_pose_at_frame(context, calib, context.scene.frame_current)
         cur_dict = soma_pose_to_anatomical(cur_soma)
-
-        if settings.pose_prompt.strip():
-            clip_text = build_user_prompt(settings.pose_prompt, current_pose=cur_dict)
-        else:
-            clip_text = json.dumps(cur_dict, indent=2)
+        clip_text = json.dumps(cur_dict, indent=2)
 
         global LAST_COPIED_TEXT
         LAST_COPIED_TEXT = clip_text
@@ -249,73 +244,6 @@ class MW_OT_DownloadBlazePose(Operator):
             return {"CANCELLED"}
         _schedule_ui_refresh_timer()
         self.report({"INFO"}, "Downloading MediaPipe BlazePose 3D ONNX (~5.6 MB)...")
-        return {"FINISHED"}
-
-
-class MW_OT_GeneratePoseFromText(Operator):
-    bl_idname = "mw.generate_pose_text"
-    bl_label = "Pose from Text (API)"
-    bl_description = "Call your configured frontier LLM API (Gemini, Claude, OpenAI, OpenRouter, Ollama) to pose the character"
-    bl_options = {"REGISTER", "UNDO"}
-
-    refine_current: bpy.props.BoolProperty(
-        name="Refine Current Pose",
-        description="Send the current rig pose JSON so the model modifies it according to your prompt",
-        default=False,
-    )
-
-    def execute(self, context: bpy.types.Context) -> set[str]:
-        arm_obj = context.active_object
-        if arm_obj is None or arm_obj.type != "ARMATURE":
-            self.report({"ERROR"}, "Select an Armature object first.")
-            return {"CANCELLED"}
-
-        settings = context.scene.motion_weave
-        prefs = get_addon_prefs(context)
-        if not settings.pose_prompt.strip():
-            self.report({"ERROR"}, "Type a pose description first.")
-            return {"CANCELLED"}
-
-        provider = prefs.llm_provider if prefs else "GEMINI"
-        temp = prefs.llm_temperature if prefs else 0.2
-
-        current_pose_dict = None
-        if self.refine_current:
-            mapping = get_active_mapping_dict(settings, arm_obj)
-            calib = calibrate_rig(
-                arm_obj,
-                mapping,
-                auto_apose_compensation=settings.auto_apose_compensation,
-                scale_height=settings.scale_height,
-            )
-            cur_soma = extract_soma_pose_at_frame(context, calib, context.scene.frame_current)
-            current_pose_dict = soma_pose_to_anatomical(cur_soma)
-
-        try:
-            pose_dict, _ = request_pose_from_llm(
-                prompt_text=settings.pose_prompt,
-                provider=provider,
-                base_url=prefs.llm_base_url if prefs else "",
-                model=prefs.llm_model if prefs else "",
-                api_key=prefs.llm_api_key if prefs else "",
-                current_pose=current_pose_dict,
-                temperature=temp,
-            )
-            _apply_anatomical_dict_to_current_frame(
-                context,
-                arm_obj,
-                pose_dict,
-                relative_to_current_root=(not self.refine_current) and settings.pose_keep_root_anchor,
-                clamp_limits=settings.pose_clamp_limits,
-            )
-        except Exception as exc:
-            self.report({"ERROR"}, f"Text-to-Pose failed: {exc}")
-            return {"CANCELLED"}
-
-        mode_label = "Refined" if self.refine_current else "Generated"
-        msg = f"{mode_label} pose at frame {context.scene.frame_current} via {provider}."
-        settings.last_status_message = msg
-        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -487,7 +415,6 @@ CLASSES = (
     MW_OT_CopySystemPrompt,
     MW_OT_CopyCurrentPosePrompt,
     MW_OT_ApplyPoseFromClipboard,
-    MW_OT_GeneratePoseFromText,
     MW_OT_GeneratePoseFromImage,
     MW_OT_ApplyOfflinePreset,
     MW_OT_MirrorCurrentPose,

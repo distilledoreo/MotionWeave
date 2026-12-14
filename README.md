@@ -3,8 +3,9 @@
 **MotionWeave** is a free, open-source Blender extension / add-on combining:
 
 1. **Local AI Motion In-Betweening** powered by **NVIDIA MotionBricks (SOMA)** on **ONNX Runtime** (~50 ms per transition on CPU — no GPU required).
-2. **Instant Offline 3D Image-to-Pose** powered by **MediaPipe BlazePose 3D ONNX** (**~5.6 MB, ~15–30 ms on CPU**, Apache 2.0) — pick any photo or reference image and estimate a full 3D pose directly onto your rig!
-3. **Frontier LLM Text-to-Pose** — one-click **Copy System Prompt / Paste Pose JSON** for ChatGPT, Claude, or Gemini web chat (zero API key needed), optional direct API/Ollama support, and an **Offline Pose Library**.
+2. **One-Click Quick Keyframing** — key all mapped body bones in one click without touching facial/prop rigs, **Key & Step +Nf** to block poses fast, jump directly between user keys (`Prev` / `Next`), delete a key pose, or reset body pose cleanly.
+3. **Instant Offline 3D Image-to-Pose** powered by **MediaPipe BlazePose 3D ONNX** (**~5.6 MB, ~15–30 ms on CPU**, Apache 2.0) — pick any photo or reference image and estimate a full 3D pose directly onto your rig.
+4. **Copy/Paste LLM Pose Tools & Offline Pose Library** — one-click **Copy System Prompt**, **Copy Current Pose**, and **Paste Pose JSON** for ChatGPT, Claude, or Gemini web chat (zero API keys), plus 7 offline presets and **Mirror Pose (L/R)**.
 
 ---
 
@@ -21,9 +22,8 @@
 - Solves all 33 metric 3D world landmarks into clean, twist-stable SOMA rotations (using elbow/knee 3D bend-plane alignment) and grounds the character's shoes directly onto `z = 0`.
 - Works directly on **SOMA, Sophia / Studio FK, Mixamo, Rigify, Auto-Rig Pro, VRM, Unreal Mannequin, and custom rigs**.
 
-### 3. Frontier LLM Text-to-Pose & Offline Pose Library
+### 3. Frontier LLM Copy/Paste Posing & Offline Pose Library
 - **Copy/Paste Workflow (Zero API Key):** Click **Copy System Prompt**, paste into ChatGPT / Claude / Gemini, copy its JSON response, and click **Paste Pose JSON at Current Frame**. Click **Copy Current Pose** to send your rig's pose JSON back for iterative refinement.
-- **Direct API / Ollama (Optional):** Supports **Google Gemini**, **Anthropic Claude**, and **OpenAI / OpenRouter / Local Ollama** via Python stdlib `urllib`.
 - **Anatomical Solver + Offline Pose Library:** Enforces human joint limits, rig-native auto-grounding, 7 zero-AI presets (*Relaxed Stand, Athletic Ready, Low Stealth Crouch, Martial Arts Guard, Friendly Wave, Airborne Jump, Seated Pose*) + **Mirror Pose (L/R)**.
 
 ### 4. Built-In SOMA Rig & Universal Retargeting
@@ -64,12 +64,11 @@
 | `motion_weave/inference.py` | MotionBricks ONNX Runtime session manager, SOMA tensor encode/decode, single-shot & chained spans |
 | `motion_weave/blazepose_3d.py` | MediaPipe BlazePose 3D ONNX (~5.6 MB) inference, 2-pass auto-crop, 33-landmark 3D-to-SOMA solver |
 | `motion_weave/anatomical_pose.py` | Copyable LLM system prompt, anatomical JSON ↔ SOMA solver, auto-grounding, offline pose presets |
-| `motion_weave/llm_client.py` | Stdlib HTTP client for Gemini / Claude / OpenAI / OpenRouter / Ollama APIs |
 | `motion_weave/rig_presets.py` | Built-in bone presets (SOMA, Mixamo, Rigify, Studio FK, Auto-Rig Pro, VRM, UE) & JSON export/import |
 | `motion_weave/retargeter.py` | Bidirectional rig calibration, smart IK/FK probing, constraint-aware solver, A-pose & height scaling |
 | `motion_weave/soma_rig.py` | Native SOMA armature builder, proxy mannequin, and demo keypose generator |
-| `motion_weave/keyframe_ops.py` | MotionBricks generation, keyframe management, model setup, and retarget operators |
-| `motion_weave/pose_ops.py` | BlazePose 3D Image-to-Pose, Copy System Prompt, Paste Pose JSON, LLM API, Offline Presets, Mirror |
+| `motion_weave/keyframe_ops.py` | Quick Keyframing (`Key Body Pose`, `Key & Step`, `Prev/Next`, `Delete`, `Reset`), MotionBricks generation, retargeting |
+| `motion_weave/pose_ops.py` | BlazePose 3D Image-to-Pose, Copy System Prompt, Paste Pose JSON, Offline Presets, Mirror |
 | `motion_weave/ui.py` & `preferences.py` | View3D N-Panel UI and Add-on Preferences |
 
 ### Development, Tests & Packaging
