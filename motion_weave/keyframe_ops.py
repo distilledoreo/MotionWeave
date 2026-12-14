@@ -22,6 +22,7 @@ from .retargeter import (
     apply_soma_clip_to_armature,
     calibrate_rig,
     ensure_fk_mode,
+    extract_soma_clip_for_frames,
     extract_soma_pose_at_frame,
     get_action_fcurves,
     get_generated_keyframe_type,
@@ -714,6 +715,13 @@ class MW_OT_RetargetAnimation(Operator):
             self.report({"ERROR"}, "Source and Target armatures must be different objects.")
             return {"CANCELLED"}
 
+        if context.mode.startswith("EDIT"):
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception:
+                self.report({"ERROR"}, "Exit Edit Mode before retargeting animation.")
+                return {"CANCELLED"}
+
         src_preset, src_map, _ = detect_rig_preset([b.name for b in src.data.bones])
         dst_preset, dst_map, _ = detect_rig_preset([b.name for b in dst.data.bones])
         if not src_map.get("Hips") or not dst_map.get("Hips"):
@@ -742,17 +750,7 @@ class MW_OT_RetargetAnimation(Operator):
         saved_frame = scene.frame_current
         frames = list(range(f_start, f_end + 1, max(1, settings.frame_step)))
 
-        import numpy as np
-
-        root_list = []
-        rot_list = []
-        for f in frames:
-            pose = extract_soma_pose_at_frame(context, src_calib, f)
-            root_list.append(pose.root_pos)
-            rot_list.append(pose.global_rot_mats)
-
-        root_arr = np.stack(root_list, axis=0)
-        rot_arr = np.stack(rot_list, axis=0)
+        root_arr, rot_arr = extract_soma_clip_for_frames(context, src_calib, frames)
 
         # Auto-switch target rig limb controllers to FK (Rigify, Studio FK / RIG_*, Auto-Rig Pro)
         ensure_fk_mode(dst, {b for b in dst_map.values() if b})

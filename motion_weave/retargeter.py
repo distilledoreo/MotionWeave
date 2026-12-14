@@ -96,7 +96,7 @@ def calibrate_rig(
         raise ValueError(f"Object {arm_obj.name!r} is not an Armature.")
 
     arm_world = arm_obj.matrix_world.copy()
-    arm_world_inv = arm_world.inverted()
+    arm_world_inv = arm_world.inverted_safe()
     arm_world_rot_np = _mat3_from_blender(arm_world)
 
     bones = arm_obj.data.bones
@@ -254,6 +254,220 @@ def extract_soma_pose_at_frame(
     return extract_soma_pose_at_current_frame(calib)
 
 
+# Constraints that actually change a bone's evaluated pose-space basis (limits/volume/etc. do not).
+_SPACE_ALTERING_CONSTRAINTS = frozenset(
+    {
+        "CHILD_OF",
+        "COPY_ROTATION",
+        "COPY_TRANSFORMS",
+        "COPY_LOCATION",
+        "ARMATURE",
+        "DAMPED_TRACK",
+        "TRACK_TO",
+        "LOCKED_TRACK",
+        "IK",
+        "SPLINE_IK",
+        "TRANSFORM",
+    }
+)
+
+
+def _bone_has_active_space_constraint(pb: bpy.types.PoseBone | None) -> bool:
+    if pb is None:
+        return False
+    for con in pb.constraints:
+        if getattr(con, "mute", False):
+            continue
+        if float(getattr(con, "influence", 1.0)) <= 1e-4:
+            continue
+        if con.type in _SPACE_ALTERING_CONSTRAINTS:
+            return True
+    return False
+
+
+def _rig_needs_constraint_solver(arm_obj: bpy.types.Object, mapped_bone_names: set[str]) -> bool:
+    """Return True only if any mapped bone or ancestor has an active space-altering constraint.
+
+    Note: `use_inherit_rotation = False` is handled analytically with zero depsgraph overhead!
+    """
+    bones = arm_obj.data.bones
+    pose_bones = arm_obj.pose.bones
+    checked: set[str] = set()
+    for bname in mapped_bone_names:
+        b = bones.get(bname)
+        while b is not None and b.name not in checked:
+            checked.add(b.name)
+            if _bone_has_active_space_constraint(pose_bones.get(b.name)):
+                return True
+            b = b.parent
+    return False
+
+
+def extract_soma_clip_for_frames(
+    context: bpy.types.Context,
+    calib: RigCalibration,
+    frames: list[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract (root_positions_soma, global_rot_mats_soma) for `frames` from `calib.arm_obj`.
+
+    For unconstrained rigs without NLA strips (e.g. SOMA_Rig, Mixamo), evaluates F-curves
+    directly in Python with ZERO `scene.frame_set()` calls so heavy target characters
+    (hair, cloth, subsurf, drivers) are never re-evaluated during source extraction.
+    """
+    arm_obj = calib.arm_obj
+    ad = getattr(arm_obj, "animation_data", None)
+    has_nla = bool(ad and getattr(ad, "nla_tracks", None) and any(not t.mute for t in ad.nla_tracks))
+    mapped_bone_names = {bname for _, _, bname in calib.ordered_mapped_joints}
+    can_use_fast_fcurves = (
+        ad is not None
+        and ad.action is not None
+        and not has_nla
+        and not _rig_needs_constraint_solver(arm_obj, mapped_bone_names)
+    )
+
+    if not can_use_fast_fcurves:
+        root_list = []
+        rot_list = []
+        for f in frames:
+            pose = extract_soma_pose_at_frame(context, calib, f)
+            root_list.append(pose.root_pos)
+            rot_list.append(pose.global_rot_mats)
+        return np.stack(root_list, axis=0), np.stack(rot_list, axis=0)
+
+    # Index F-curves per bone name and property
+    bones = arm_obj.data.bones
+    pose_bones = arm_obj.pose.bones
+    needed_bones: set[str] = set()
+    for bname in mapped_bone_names:
+        b = bones.get(bname)
+        while b is not None and b.name not in needed_bones:
+            needed_bones.add(b.name)
+            b = b.parent
+
+    bone_fcurves: dict[str, dict[str, dict[int, object]]] = {}
+    for fc in get_action_fcurves(arm_obj):
+        if not fc.data_path.startswith('pose.bones["'):
+            continue
+        parts = fc.data_path.split('"', 2)
+        bname = parts[1]
+        if bname not in needed_bones:
+            continue
+        prop = parts[2].lstrip("].")
+        if prop in ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale"):
+            bone_fcurves.setdefault(bname, {}).setdefault(prop, {})[fc.array_index] = fc
+
+    # Sort needed bones top-down
+    def _depth(b: bpy.types.Bone) -> int:
+        d = 0
+        curr = b
+        while curr.parent is not None:
+            d += 1
+            curr = curr.parent
+        return d
+
+    ordered_needed = sorted((bones[n] for n in needed_bones), key=_depth)
+    rest_mats = {b.name: b.matrix_local.copy() for b in ordered_needed}
+    rest_inv = {b.name: b.matrix_local.inverted_safe() for b in ordered_needed}
+    # Current fallback transforms for unkeyed channels
+    cur_loc = {b.name: tuple(pose_bones[b.name].location) for b in ordered_needed}
+    cur_quat = {b.name: tuple(pose_bones[b.name].rotation_quaternion) for b in ordered_needed}
+    cur_eul = {b.name: tuple(pose_bones[b.name].rotation_euler) for b in ordered_needed}
+    cur_aa = {b.name: tuple(pose_bones[b.name].rotation_axis_angle) for b in ordered_needed}
+    cur_scl = {b.name: tuple(pose_bones[b.name].scale) for b in ordered_needed}
+    rot_modes = {b.name: pose_bones[b.name].rotation_mode for b in ordered_needed}
+
+    from mathutils import Euler
+
+    num_f = len(frames)
+    root_out = np.empty((num_f, 3), dtype=np.float32)
+    rot_out = np.empty((num_f, SOMA_NUM_JOINTS, 3, 3), dtype=np.float32)
+
+    for fi, frame in enumerate(frames):
+        pose_mats_arm: dict[str, Matrix] = {}
+        for bone in ordered_needed:
+            bn = bone.name
+            fcs = bone_fcurves.get(bn)
+
+            loc = list(cur_loc[bn])
+            if fcs and "location" in fcs:
+                for idx, fc in fcs["location"].items():
+                    loc[idx] = fc.evaluate(frame)
+
+            rmode = rot_modes[bn]
+            if rmode == "QUATERNION":
+                q = list(cur_quat[bn])
+                if fcs and "rotation_quaternion" in fcs:
+                    for idx, fc in fcs["rotation_quaternion"].items():
+                        q[idx] = fc.evaluate(frame)
+                rot_m = Quaternion(q).normalized().to_matrix().to_4x4()
+            elif rmode == "AXIS_ANGLE":
+                aa = list(cur_aa[bn])
+                if fcs and "rotation_axis_angle" in fcs:
+                    for idx, fc in fcs["rotation_axis_angle"].items():
+                        aa[idx] = fc.evaluate(frame)
+                rot_m = Quaternion(Vector((aa[1], aa[2], aa[3])), aa[0]).to_matrix().to_4x4()
+            else:
+                e = list(cur_eul[bn])
+                if fcs and "rotation_euler" in fcs:
+                    for idx, fc in fcs["rotation_euler"].items():
+                        e[idx] = fc.evaluate(frame)
+                rot_m = Euler(e, rmode).to_matrix().to_4x4()
+
+            scl = list(cur_scl[bn])
+            if fcs and "scale" in fcs:
+                for idx, fc in fcs["scale"].items():
+                    scl[idx] = fc.evaluate(frame)
+            scl_m = Matrix.Diagonal((scl[0], scl[1], scl[2], 1.0))
+            m_basis = Matrix.Translation(loc) @ rot_m @ scl_m
+
+            if bone.parent is None:
+                m_base = rest_mats[bn]
+            else:
+                rel = rest_inv[bone.parent.name] @ rest_mats[bn]
+                if bone.use_inherit_rotation:
+                    m_base = pose_mats_arm[bone.parent.name] @ rel
+                else:
+                    head_pos = (pose_mats_arm[bone.parent.name] @ rel).translation
+                    m_base = rest_mats[bn].to_3x3().to_4x4()
+                    m_base.translation = head_pos
+
+            pose_mats_arm[bn] = m_base @ m_basis
+
+        # Convert evaluated armature matrices into SomaPose
+        global_rots = np.empty((SOMA_NUM_JOINTS, 3, 3), dtype=np.float32)
+        root_pos_soma = np.array([0.0, SOMA_DEFAULT_HIP_HEIGHT, 0.0], dtype=np.float32)
+        mapped_mask = np.zeros(SOMA_NUM_JOINTS, dtype=bool)
+        for j, jname in enumerate(SOMA_JOINT_NAMES):
+            bname = calib.mapping.get(jname, "")
+            if not bname or bname not in pose_mats_arm or jname not in calib.bone_to_soma_basis:
+                continue
+            m_world = calib.arm_world_mat @ pose_mats_arm[bname]
+            r_b_soma = R_BLENDER_TO_SOMA @ _mat3_from_blender(m_world)
+            global_rots[j] = r_b_soma @ calib.bone_to_soma_basis[jname]
+            mapped_mask[j] = True
+            if j == 0:
+                p_b = _vec3_from_blender(m_world.translation)
+                p_b_rel = np.array(
+                    [p_b[0], p_b[1], p_b[2] - calib.rig_floor_z],
+                    dtype=np.float32,
+                ) * calib.scale_rig_to_soma
+                root_pos_soma = R_BLENDER_TO_SOMA @ p_b_rel
+
+        if not mapped_mask[0]:
+            global_rots[0] = SOMA_TPOSE_GLOBAL_ROTATIONS[0].copy()
+        for j in range(1, SOMA_NUM_JOINTS):
+            if mapped_mask[j]:
+                continue
+            p = SOMA_PARENT_INDICES[j]
+            rel_tpose = SOMA_TPOSE_GLOBAL_ROTATIONS[p].T @ SOMA_TPOSE_GLOBAL_ROTATIONS[j]
+            global_rots[j] = global_rots[p] @ rel_tpose
+
+        root_out[fi] = root_pos_soma
+        rot_out[fi] = global_rots
+
+    return root_out, rot_out
+
+
 def _np_mat3_to_blender(m: np.ndarray) -> Matrix:
     return Matrix(
         (
@@ -308,43 +522,27 @@ def ensure_fk_mode(arm_obj: bpy.types.Object, mapped_bones: set[str] | None = No
 
             if matched_cons:
                 # Probe 0.0 vs 1.0 and pick whichever maximizes FK constraint influence!
+                is_int_prop = isinstance(pb[key], int) and not isinstance(pb[key], bool)
                 best_val = 1.0 if low != "fk_ik" else 0.0
                 best_inf = -1.0
                 for cand in (0.0, 1.0):
-                    pb[key] = cand
+                    pb[key] = int(cand) if is_int_prop else float(cand)
                     bpy.context.view_layer.update()
                     inf = sum(float(c.influence) for c in matched_cons)
                     if inf > best_inf:
                         best_inf = inf
                         best_val = cand
-                pb[key] = best_val
-                bpy.context.view_layer.update()
+                pb[key] = int(best_val) if is_int_prop else float(best_val)
             else:
                 # Standard fallback: Rigify IK_FK=1.0 -> FK, Auto-Rig Pro ik_fk_switch=1.0 -> FK, fk_ik=0.0 -> FK
-                pb[key] = 0.0 if low == "fk_ik" else 1.0
+                is_int_prop = isinstance(pb[key], int) and not isinstance(pb[key], bool)
+                val = 0.0 if low == "fk_ik" else 1.0
+                pb[key] = int(val) if is_int_prop else float(val)
             changed += 1
 
     if changed:
         bpy.context.view_layer.update()
     return changed
-
-
-def _rig_needs_constraint_solver(arm_obj: bpy.types.Object, mapped_bone_names: set[str]) -> bool:
-    """Return True if any mapped bone or ancestor has constraints or non-inherited rotation."""
-    bones = arm_obj.data.bones
-    pose_bones = arm_obj.pose.bones
-    checked: set[str] = set()
-    for bname in mapped_bone_names:
-        b = bones.get(bname)
-        while b is not None and b.name not in checked:
-            checked.add(b.name)
-            if b.parent is not None and (not b.use_inherit_rotation):
-                return True
-            pb = pose_bones.get(b.name)
-            if pb is not None and len(pb.constraints) > 0:
-                return True
-            b = b.parent
-    return False
 
 
 def get_generated_keyframe_type() -> str:
@@ -389,7 +587,7 @@ def apply_soma_clip_to_armature(
 
     # Precompute rest matrices and parent rest inverses for all bones in the armature
     rest_mats = {b.name: b.matrix_local.copy() for b in bones}
-    rest_inv = {b.name: b.matrix_local.inverted() for b in bones}
+    rest_inv = {b.name: b.matrix_local.inverted_safe() for b in bones}
 
     # Precompute all bones sorted by hierarchy depth so intermediate unmapped bones propagate cleanly
     all_bones_ordered = list(bones)
@@ -419,7 +617,7 @@ def apply_soma_clip_to_armature(
     written_frames: list[int] = []
     step = max(1, int(frame_step))
 
-    def _write_bone_transform(pb: bpy.types.PoseBone, q_basis: Quaternion, t_basis: Vector | None, frame: int) -> None:
+    def _set_bone_transform_only(pb: bpy.types.PoseBone, q_basis: Quaternion, t_basis: Vector | None) -> None:
         bname = pb.name
         if bname in prev_quats and q_basis.dot(prev_quats[bname]) < 0.0:
             q_basis = -q_basis
@@ -427,11 +625,9 @@ def apply_soma_clip_to_armature(
 
         if pb.rotation_mode == "QUATERNION":
             pb.rotation_quaternion = q_basis
-            pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
         elif pb.rotation_mode == "AXIS_ANGLE":
             axis, ang = q_basis.to_axis_angle()
             pb.rotation_axis_angle = (ang, axis.x, axis.y, axis.z)
-            pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
         else:
             eul = (
                 q_basis.to_euler(pb.rotation_mode, prev_eulers[bname])
@@ -440,91 +636,171 @@ def apply_soma_clip_to_armature(
             )
             prev_eulers[bname] = eul.copy()
             pb.rotation_euler = eul
-            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
 
         if t_basis is not None:
             pb.location = t_basis
+
+    def _insert_bone_keyframe(pb: bpy.types.PoseBone, has_loc: bool, frame: int) -> None:
+        if pb.rotation_mode == "QUATERNION":
+            pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+        elif pb.rotation_mode == "AXIS_ANGLE":
+            pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+        else:
+            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+        if has_loc:
             pb.keyframe_insert(data_path="location", frame=frame)
 
-    for i, frame in enumerate(frames):
-        if skip_endpoints and (i == 0 or i == num_frames - 1):
-            continue
-        if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
-            continue
+    def _write_bone_transform(pb: bpy.types.PoseBone, q_basis: Quaternion, t_basis: Vector | None, frame: int) -> None:
+        _set_bone_transform_only(pb, q_basis, t_basis)
+        _insert_bone_keyframe(pb, t_basis is not None, frame)
 
-        if use_constraint_solver:
-            # Constraint-aware solver using Blender's convert_space() top-down.
-            # Handles Child Of, Copy Rotation, MCH helper bones, and use_inherit_rotation=False!
-            for soma_idx, soma_name, bname in calib.ordered_mapped_joints:
+    # Precompute which bones actually require constraint evaluation vs analytical math
+    constrained_bones: set[str] = set()
+    if use_constraint_solver:
+        for _, _, bname in calib.ordered_mapped_joints:
+            b = bones.get(bname)
+            while b is not None:
+                if _bone_has_active_space_constraint(pose_bones.get(b.name)):
+                    constrained_bones.add(bname)
+                    break
+                b = b.parent
+
+    if use_constraint_solver:
+        # Detach existing action during constraint solving so view_layer.update() never
+        # snaps parent bones back to stale keyframes at scene.frame_current!
+        saved_action = arm_obj.animation_data.action
+        saved_slot = getattr(arm_obj.animation_data, "action_slot", None)
+        solved_frames: list[tuple[int, list[tuple[str, Quaternion, Vector | None]]]] = []
+        try:
+            arm_obj.animation_data.action = None
+            for i, frame in enumerate(frames):
+                if skip_endpoints and (i == 0 or i == num_frames - 1):
+                    continue
+                if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
+                    continue
+
+                frame_records: list[tuple[str, Quaternion, Vector | None]] = []
+                # Solve grouped by hierarchy depth so we flush view_layer.update() at most once per depth level
+                # (instead of 22 times per frame), cutting depsgraph work by ~5x on constrained studio rigs.
+                depth_groups: list[list[tuple[int, str, str]]] = []
+                last_depth = -1
+                for item in calib.ordered_mapped_joints:
+                    d = _depth(bones[item[2]])
+                    if d != last_depth:
+                        depth_groups.append([item])
+                        last_depth = d
+                    else:
+                        depth_groups[-1].append(item)
+
+                for g_idx, group in enumerate(depth_groups):
+                    for soma_idx, soma_name, bname in group:
+                        pb = pose_bones[bname]
+                        basis_m = calib.bone_to_soma_basis[soma_name]
+
+                        r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
+                        r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
+                        r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
+
+                        target_pose_mat = r_arm_target.to_4x4()
+                        if soma_idx == 0:
+                            p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
+                            p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
+                            target_pose_mat.translation = calib.arm_world_inv @ p_world
+                        else:
+                            target_pose_mat.translation = pb.matrix.translation
+
+                        local_mat = arm_obj.convert_space(
+                            pose_bone=pb,
+                            matrix=target_pose_mat,
+                            from_space="POSE",
+                            to_space="LOCAL",
+                        )
+                        q_basis = local_mat.to_quaternion().normalized()
+                        t_basis = local_mat.to_translation() if soma_idx == 0 else None
+                        _set_bone_transform_only(pb, q_basis, t_basis)
+                        frame_records.append((bname, prev_quats[bname].copy(), t_basis.copy() if t_basis is not None else None))
+                    # Only flush depsgraph between parent levels (skip leaf level)
+                    if g_idx < len(depth_groups) - 1:
+                        bpy.context.view_layer.update()
+
+                solved_frames.append((frame, frame_records))
+        finally:
+            arm_obj.animation_data.action = saved_action
+            if saved_slot is not None and hasattr(arm_obj.animation_data, "action_slot"):
+                try:
+                    arm_obj.animation_data.action_slot = saved_slot
+                except Exception:
+                    pass
+
+        # Reset continuity trackers and bulk-insert all solved keyframes with zero depsgraph churn
+        prev_quats.clear()
+        prev_eulers.clear()
+        for frame, frame_records in solved_frames:
+            for bname, q_basis, t_basis in frame_records:
+                _write_bone_transform(pose_bones[bname], q_basis, t_basis, frame)
+            written_frames.append(frame)
+    else:
+        # Fast analytical top-down path (ZERO view_layer.update() calls! Handles use_inherit_rotation=False natively!)
+        # Restrict traversal to mapped bones and their ancestors so 467-bone studio rigs skip facial/cloth bones!
+        needed_bone_names: set[str] = set()
+        for bname in mapped_bone_names:
+            b = bones.get(bname)
+            while b is not None and b.name not in needed_bone_names:
+                needed_bone_names.add(b.name)
+                b = b.parent
+        needed_bones_ordered = [b for b in all_bones_ordered if b.name in needed_bone_names]
+
+        for i, frame in enumerate(frames):
+            if skip_endpoints and (i == 0 or i == num_frames - 1):
+                continue
+            if step > 1 and i > 0 and i < num_frames - 1 and (i % step) != 0:
+                continue
+
+            pose_mats_arm: dict[str, Matrix] = {}
+
+            for bone in needed_bones_ordered:
+                bname = bone.name
                 pb = pose_bones[bname]
+
+                if bone.parent is not None:
+                    rel = rest_inv[bone.parent.name] @ rest_mats[bname]
+                    if bone.use_inherit_rotation:
+                        m_base = pose_mats_arm[bone.parent.name] @ rel
+                    else:
+                        head_pos = (pose_mats_arm[bone.parent.name] @ rel).translation
+                        m_base = rest_mats[bname].to_3x3().to_4x4()
+                        m_base.translation = head_pos
+                else:
+                    m_base = rest_mats[bname].copy()
+
+                entry = bone_to_soma_entry.get(bname)
+                if entry is None:
+                    pose_mats_arm[bname] = m_base @ pb.matrix_basis
+                    continue
+
+                soma_idx, soma_name = entry
                 basis_m = calib.bone_to_soma_basis[soma_name]
 
                 r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
                 r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
                 r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
 
-                target_pose_mat = r_arm_target.to_4x4()
+                m_base_rot = m_base.to_3x3().normalized()
+                r_basis = m_base_rot.inverted_safe() @ r_arm_target
+                q_basis = r_basis.to_quaternion().normalized()
+
+                t_basis = None
                 if soma_idx == 0:
                     p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
                     p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
-                    target_pose_mat.translation = calib.arm_world_inv @ p_world
-                else:
-                    target_pose_mat.translation = pb.matrix.translation
+                    p_arm_target = calib.arm_world_inv @ p_world
+                    t_basis = m_base.inverted_safe() @ p_arm_target
 
-                local_mat = arm_obj.convert_space(
-                    pose_bone=pb,
-                    matrix=target_pose_mat,
-                    from_space="POSE",
-                    to_space="LOCAL",
-                )
-                q_basis = local_mat.to_quaternion().normalized()
-                t_basis = local_mat.to_translation() if soma_idx == 0 else None
+                m_basis = Matrix.Translation(t_basis or Vector((0.0, 0.0, 0.0))) @ q_basis.to_matrix().to_4x4()
+                pose_mats_arm[bname] = m_base @ m_basis
                 _write_bone_transform(pb, q_basis, t_basis, frame)
-                bpy.context.view_layer.update()
 
             written_frames.append(frame)
-            continue
-
-        # Fast analytical top-down path for unconstrained rigs (SOMA, Mixamo, standard deform rigs)
-        pose_mats_arm: dict[str, Matrix] = {}
-
-        for bone in all_bones_ordered:
-            bname = bone.name
-            pb = pose_bones[bname]
-
-            if bone.parent is not None:
-                m_base = pose_mats_arm[bone.parent.name] @ (rest_inv[bone.parent.name] @ rest_mats[bname])
-            else:
-                m_base = rest_mats[bname].copy()
-
-            entry = bone_to_soma_entry.get(bname)
-            if entry is None:
-                pose_mats_arm[bname] = m_base @ pb.matrix_basis
-                continue
-
-            soma_idx, soma_name = entry
-            basis_m = calib.bone_to_soma_basis[soma_name]
-
-            r_bone_soma = global_rot_mats_soma[i, soma_idx] @ basis_m.T
-            r_bone_world_np = R_SOMA_TO_BLENDER @ r_bone_soma
-            r_arm_target = arm_rot_inv_bl @ _np_mat3_to_blender(r_bone_world_np)
-
-            m_base_rot = m_base.to_3x3().normalized()
-            r_basis = m_base_rot.inverted() @ r_arm_target
-            q_basis = r_basis.to_quaternion().normalized()
-
-            t_basis = None
-            if soma_idx == 0:
-                p_b_rel = (R_SOMA_TO_BLENDER @ root_positions_soma[i]) * inv_scale
-                p_world = Vector((float(p_b_rel[0]), float(p_b_rel[1]), float(p_b_rel[2] + calib.rig_floor_z)))
-                p_arm_target = calib.arm_world_inv @ p_world
-                t_basis = m_base.inverted() @ p_arm_target
-
-            m_basis = Matrix.Translation(t_basis or Vector((0.0, 0.0, 0.0))) @ q_basis.to_matrix().to_4x4()
-            pose_mats_arm[bname] = m_base @ m_basis
-            _write_bone_transform(pb, q_basis, t_basis, frame)
-
-        written_frames.append(frame)
 
     # Tag written keyframes with keyframe_type (e.g. 'GENERATED' / 'JITTER' so Clear Generated works cleanly!)
     if written_frames and action is not None:
